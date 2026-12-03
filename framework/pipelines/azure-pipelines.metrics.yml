@@ -1,0 +1,184 @@
+# framework/pipelines/azure-pipelines.metrics.yml
+#
+# ┌────────────────────────────────────────────────────────────────────────────────────────┐
+# │ ADOPTION + PRODUCTIVITY REPORTING — a SEPARATE pipeline, on a SCHEDULE.                 │
+# │                                                                                        │
+# │ This is not a gate. It runs on a clock, not on a code change, so it is its own pipeline │
+# │ definition rather than a stage in the gate pipeline.                                    │
+# │                                                                                        │
+# │ WHY A PIPELINE AND NOT SOMEBODY'S LAPTOP: a cadence that depends on a person remembering│
+# │ dies. In observed adoptions the KPI cadence stopped after a single sprint, and the team  │
+# │ then could not tell whether the gates had helped. A committed pipeline survives leave,   │
+# │ handover and machine changes; a personal reminder does not. It also runs under the build │
+# │ identity, so the numbers are reproducible and auditable rather than "whatever one person │
+# │ could see".                                                                             │
+# └────────────────────────────────────────────────────────────────────────────────────────┘
+#
+# Create the ADO pipeline object from this file, then let the schedule below drive it.
+# Nothing here is project-specific — set the variables in §12 / pipeline variables.
+
+trigger: none          # never on a push — this is a clock-driven report, not a gate
+pr: none               # never on a PR
+
+schedules:
+  # Weekly. Adjust the cron to your sprint boundary (e.g. the morning after sprint end).
+  # ADO cron is UTC: minute hour day-of-month month day-of-week
+  - cron: '0 6 * * Mon'
+    displayName: Weekly adoption + productivity report
+    branches:
+      include:
+        - main                       # ← your §12.1 default branch
+    always: true                     # run even when nothing changed — the trend is the point
+
+parameters:
+  - name: pythonVersion
+    type: string
+    default: '3.12'
+  - name: sprintWeeks
+    type: number
+    default: 2                       # bucket length — match your sprint cadence
+  - name: windowWeeks
+    type: number
+    default: 12                      # how far back the "current" window reaches
+  - name: commitReports
+    type: boolean
+    default: true                    # commit the markdown back into docs/metrics/ (see the guard below)
+
+variables:
+  # Set these as pipeline variables (or in a variable group). All project-specific — none are shipped.
+  #   adoOrg / adoProject : your organisation + project
+  #   teamTags            : comma-separated work-item tag(s) scoping this team (optional)
+  #   teamFte             : team size used for the SP/FTE figure
+  # ADO_PAT is only needed if the build identity cannot read work items directly.
+  - name: reportDir
+    value: docs/metrics
+
+stages:
+  - stage: Metrics
+    displayName: Adoption + productivity reporting
+    jobs:
+      - job: report
+        displayName: Generate the adoption scorecard + productivity gain
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            persistCredentials: true          # required for the commit-back step below
+            fetchDepth: 0
+
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }
+
+          - script: |
+              set -euo pipefail
+              mkdir -p "$(reportDir)"
+              SINCE=$(date -u -d "${{ parameters.windowWeeks }} weeks ago" +%Y-%m-%d)
+              UNTIL=$(date -u +%Y-%m-%d)
+              echo "Reporting window: $SINCE -> $UNTIL"
+
+              # 1. Adoption scorecard. Passing --org/--project also scores branch-policy ENFORCEMENT
+              #    (whether G1/G2 can actually BLOCK a merge) — the signal that distinguishes a
+              #    framework that changed behaviour from one that is merely installed.
+              python framework/pipelines/scripts/adoption-report.py \
+                --repo-root . \
+                --org "$(adoOrg)" --project "$(adoProject)" \
+                ${TEAM_TAGS:+--tags "$TEAM_TAGS"} \
+                --out "$(reportDir)/adoption-$UNTIL.json" \
+                --markdown "$(reportDir)/adoption-$UNTIL.md"
+
+              # 2. Productivity vs the pinned baseline. If docs/metrics/baseline.json does not exist
+              #    yet, this run CAPTURES it instead of comparing — that first run IS the baseline.
+              if [ -f "$(reportDir)/baseline.json" ]; then
+                python framework/pipelines/scripts/baseline-metrics.py \
+                  --org "$(adoOrg)" --project "$(adoProject)" \
+                  --since "$SINCE" --until "$UNTIL" \
+                  ${TEAM_TAGS:+--tags "$TEAM_TAGS"} --fte "$(teamFte)" \
+                  --sprint-weeks ${{ parameters.sprintWeeks }} \
+                  --compare "$(reportDir)/baseline.json" \
+                  --out "$(reportDir)/productivity-$UNTIL.json" \
+                  --markdown "$(reportDir)/productivity-gain-$UNTIL.md"
+              else
+                echo "No baseline yet — capturing this window AS the baseline."
+                python framework/pipelines/scripts/baseline-metrics.py \
+                  --org "$(adoOrg)" --project "$(adoProject)" \
+                  --since "$SINCE" --until "$UNTIL" \
+                  ${TEAM_TAGS:+--tags "$TEAM_TAGS"} --fte "$(teamFte)" \
+                  --sprint-weeks ${{ parameters.sprintWeeks }} \
+                  --out "$(reportDir)/baseline.json" \
+                  --markdown "$(reportDir)/baseline.md"
+              fi
+            displayName: Run the adoption + productivity reports
+            env:
+              TEAM_TAGS: $(teamTags)
+              ADO_PAT: $(ADO_PAT)               # optional — omit if the build identity can read work items
+
+          # v1.42.0 — the framework feedback pack (agent.md §12.17): an ALLOW-LIST of counts, rates and
+          # framework names from the two reports; feedback_pack.py refuses to write it if any string looks
+          # private. Published as its own artifact, never committed: the Dev Lead forwards it monthly.
+          - script: |
+              set -uo pipefail
+              UNTIL=$(date -u +%Y-%m-%d)
+              CURRENT="$(reportDir)/productivity-$UNTIL.json"
+              [ -f "$CURRENT" ] || CURRENT="$(reportDir)/baseline.json"
+              mkdir -p "$(Build.ArtifactStagingDirectory)/feedback"
+              python framework/scripts/feedback_pack.py build --repo-root . \
+                --adoption "$(reportDir)/adoption-$UNTIL.json" \
+                --baseline "$(reportDir)/baseline.json" --current "$CURRENT" \
+                --out "$(Build.ArtifactStagingDirectory)/feedback/framework-feedback-$(date -u +%Y-%m).json" \
+                || echo "##vso[task.logissue type=warning]No feedback pack this run (see the log above); the reports are unaffected."
+            displayName: Build the framework feedback pack (no private data)
+          - task: PublishBuildArtifacts@1
+            displayName: Publish the framework feedback pack
+            condition: succeededOrFailed()
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/feedback'
+              ArtifactName: framework-feedback
+
+          # Always publish, so the report is retrievable even when the commit-back is off.
+          - task: PublishBuildArtifacts@1
+            displayName: Publish the reports as a build artifact
+            inputs:
+              PathtoPublish: '$(reportDir)'
+              ArtifactName: adoption-metrics
+
+          # ------------------------------------------------------------------
+          # Commit the reports back so the team sees the trend in the repo.
+          # ⚠ TWO GUARDS, both required, or this loops:
+          #   1. `[skip ci]` in the subject stops the gate pipelines re-triggering on this commit.
+          #   2. ALSO exclude docs/metrics/** from the gate pipeline's `trigger.paths`, because
+          #      `[skip ci]` is honoured by some triggers and not others. Belt and braces.
+          # ------------------------------------------------------------------
+          - ${{ if eq(parameters.commitReports, true) }}:
+              - script: |
+                  set -euo pipefail
+                  if [ -z "$(git status --porcelain "$(reportDir)")" ]; then
+                    echo "No report changes to commit."; exit 0
+                  fi
+                  git config user.email "$(Build.RequestedForEmail)"
+                  git config user.name  "Adoption metrics (pipeline)"
+                  git add "$(reportDir)"
+                  git commit -m "chore(metrics): adoption + productivity report [skip ci]"
+                  git push origin HEAD:$(Build.SourceBranchName)
+                displayName: Commit the reports to docs/metrics/ ([skip ci])
+
+          # ------------------------------------------------------------------
+          # OPTIONAL delivery — OFF by default, and deliberately so.
+          #
+          # Emailing a report to leadership is an outward-facing publish; it should be a conscious
+          # choice, not something that starts happening after an upgrade. The DEFAULT path is the
+          # artifact above plus an ADO *notification subscription* (Project Settings → Notifications),
+          # which emails the team a link on completion and needs no credentials at all.
+          #
+          # If you do want a push notification, uncomment ONE of these and put the destination in a
+          # pipeline secret. Never commit a webhook URL or a distribution list to the repo.
+          #
+          # - script: |
+          #     curl -s -H 'Content-Type: application/json' \
+          #       -d "{\"text\": \"Adoption report ready: $(Build.BuildNumber)\"}" \
+          #       "$(reportWebhookUrl)"          # Teams/Slack incoming webhook (a pipeline SECRET)
+          #   displayName: Notify the team channel
+          #
+          # For email specifically, use your organisation's approved mechanism (a marketplace
+          # send-mail task, Microsoft Graph, or a Logic App). Those need an app registration or SMTP
+          # credentials that are project-specific — the framework ships the hook point, not the wiring.
+          # ------------------------------------------------------------------

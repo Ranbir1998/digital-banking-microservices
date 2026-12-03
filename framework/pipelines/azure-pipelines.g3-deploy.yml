@@ -1,0 +1,821 @@
+# framework/pipelines/azure-pipelines.g3-deploy.yml
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────┐
+# │ THIS IS A STAGE *TEMPLATE*. It references scripts under framework/pipelines/scripts/.    │
+# │                                                                                          │
+# │ ⚠ PLATFORM PREREQUISITE — DO NOT IMPORT THIS STAGE UNTIL THE PLATFORM GATE IS `go`.      │
+# │ Every job here needs infrastructure that does not exist by default: a container registry │
+# │ the pipeline identity may push to, a deployed staging environment, and a reachable        │
+# │ `$(stagingUrl)`. Run the platform pre-flight in the sdlc-check-platform-prerequisites skill │
+# │ first; `docs/ops/platform-prerequisites-<env>.md` must record `gate_status: go` for the   │
+# │ target environment (preflight.py enforces it whenever this tier is on). Importing this    │
+# │ stage before then produces long, expensive, confusingly-failing runs.                     │
+# │                                                                                          │
+# │ Project-owned script: `smoke-test.py` (it needs the app's own routes) — see               │
+# │ scripts/README.md. All other adapters (zap-gate.py) ship runnable.                        │
+# └───────────────────────────────────────────────────────────────────────────────────────┘
+#
+# G3 (deploy tier) — Build, container validation & staging integration testing.
+# Imported as a stage template. Stage id: G3_Deploy. dependsOn: G3_Static.
+#
+# Jobs: Docker build + push · container health check + smoke test · E2E (Playwright) ·
+#       load/perf (JMeter) · DAST (OWASP ZAP).
+#
+# The cheap half of G3 — SAST, OSS dependency + license, secret scanning, spec traceability,
+# SBOM, release note — lives in azure-pipelines.g3-static.yml and needs none of this
+# infrastructure. Teams without a deployed environment adopt that tier alone.
+#
+# E2E and load/perf tests require a deployed staging environment — they cannot run in G1
+# (on commit) because the code isn't deployed yet.
+
+parameters:
+  # WHEN this tier runs — a policy decision, so it belongs to the project, not to this template.
+  #
+  # The default reproduces the pre-v1.37.1 behaviour exactly: run on merge, not on pull requests.
+  # Override it from your own root pipeline to scope the tier by branch, tag or environment
+  # (agent.md §12.9) WITHOUT editing this file, which pipelines/README.md asks you not to do.
+  #
+  #   release branches only:
+  #     stageCondition: "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))"
+  #
+  #   BLOCKING PR VALIDATION — the static tier is checkout-only, so it can run on PRs. Combined
+  #   with a required branch policy this is the only configuration in which G3 can actually block
+  #   a merge, and it is what adoption-report.py scores green. It costs seven jobs per PR, so it
+  #   is a deliberate choice rather than the default:
+  #     stageCondition: "succeeded()"
+  #
+  # ⚠ This is a RUNTIME condition. Branch matching must never be a compile-time `${{ if }}` on
+  # Build.SourceBranch — that variable does not exist at template-expansion time, so the stage
+  # silently drops or silently stays: a no-op gate that looks green.
+  - name: stageCondition
+    type: string
+    default: "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))"
+  # The pipeline's Preflight stage. When set, G3_Deploy depends on it directly and runs only if it is
+  # green — on top of stageCondition. A permissive condition (succeededOrFailed(), the onboarding pattern)
+  # ignores a red upstream, and on a real run G3_Deploy built images after preflight had failed on the
+  # missing platform gate doc. Root and release pass 'Preflight'. Empty = no such stage.
+  - name: preflightStage
+    type: string
+    default: ''
+  # v1.37.1: container image scanning. guidelines/devops.md §5.2 required it and nothing
+  # implemented it, so the OS-package layer inside the image was covered by no gate.
+  # Mode mirrors secretScanMode, so delegating to a platform control is a recorded decision:
+  #   enforce        - scan and block on new findings at/above maxAllowedSeverity (default)
+  #   warn           - scan and report, do not block (onboarding)
+  #   not-applicable - skip. THIS IS THE DEFAULT, deliberately: the security baseline is a
+  #                    single shared file and `seed-baseline.py --seed` refuses to run when
+  #                    it already exists, so a project that has already baselined SAST/deps
+  #                    cannot absorb a NEW gate's pre-existing findings. Adopting this gate
+  #                    is therefore a deliberate act:
+  #                      1. set `warn` and run once,
+  #                      2. `seed-baseline.py --adopt-gate container` to take the existing
+  #                         OS CVEs on as recorded debt,
+  #                      3. set `enforce` — from then on only NEW CVEs block.
+  #                    Leaving it `not-applicable` is fine IF a platform control does this.
+  #                    Record which one in agent.md §12 — the adoption report scores this
+  #                    area, so an unexamined default shows up rather than staying silent.
+  - name: containerScanMode
+    type: string
+    default: 'not-applicable'
+    values: [ 'enforce', 'warn', 'not-applicable' ]
+  # Pinned: container-gate.py parses this scanner's JSON output.
+  # F55 — v0.79.6 read the v5 vulnerability database, which Anchore no longer publishes (v0.88.0,
+  # March 2025, moved to the v6 schema), so it refused to scan: "db could not be loaded: the
+  # vulnerability database was built 30 weeks ago (max allowed age is 5 days)". Keep this pin on a
+  # release that reads a database Anchore still builds; scanner-pins.json tracks its review date.
+  - name: grypeVersion
+    type: string
+    default: 'v0.120.0'
+  # F-G08 — sha256 of grype_<v>_linux_amd64.tar.gz (the release's checksums.txt); bump with the version.
+  - name: grypeChecksum
+    type: string
+    default: 'a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e'
+  # Pinned: zap-gate.py parses this scanner's JSON output.
+  - name: zapVersion
+    type: string
+    default: '2.15.0'
+  # T-1.8 — pin ZAP by DIGEST, not just tag (a tag is mutable; `zap-stable` in particular floats).
+  # Resolve once with registry access — `docker buildx imagetools inspect zaproxy/zap-stable:<version>`
+  # — and set the bare `sha256:...` here, with zapVersion and scanner-pins.json. F-G08: REQUIRED — an
+  # empty digest fails the ZAP job (the mutable tag is no longer a fallback).
+  - name: zapDigest
+    type: string
+    default: 'sha256:8dc78e39fafc3281ac2cf54eab05c3ea02721a1ea58f1c135f981a57f4e218b1'
+  # C9 / decision 7 — DAST depth. `baseline` (default) is passive only: it finds missing headers,
+  # cookie flags and info leaks, but NOT SQLi/XSS/command-injection/traversal/SSTI. `full` runs the
+  # ACTIVE scanner (zap-full-scan.py) — the real OWASP Top 10 pass — but it MUTATES state, so enable it
+  # only against a DISPOSABLE environment, never shared staging. §8 wording corrected to match (C10).
+  - name: zapScanMode
+    type: string
+    default: 'baseline'
+    values: [ 'baseline', 'full' ]
+  - name: maxAllowedSeverity
+    type: string
+    default: 'High'                        # findings ≥ this block; below it they are reported, not blocked (F-G09: set Medium to block Medium); critical / secret / touched-file always block
+  - name: nodeVersion
+    type: string
+    default: '24.x'
+  # F27 — where the UI's package.json / Playwright config live. Default '.' = repo root; set to a
+  # subfolder (e.g. 'web') when the UI is not at the root. Used by the e2e job's Node/npm/npx steps.
+  - name: workingDirectory
+    type: string
+    default: '.'
+  - name: dockerfilePath
+    type: string
+    default: 'Dockerfile'
+  # F14 — build context and the app's listen port are project-specific. Defaults reproduce the old
+  # hardcoded behaviour (build from the repo root, app listens on 8000) so nothing changes unless set.
+  - name: buildContext
+    type: string
+    default: '.'
+  - name: containerPort
+    type: number
+    default: 8000
+  # Item 2 (v1.39.3) — a repo that ships SEVERAL images (agent.md §12.15 `components:`). The PRIMARY image
+  # stays the one above — the `imageName` variable + dockerfilePath / buildContext / containerPort — and
+  # is the app the smoke test, E2E and ZAP exercise. Every image listed here is built, scanned and pushed
+  # in the SAME container_build job (same tag, registry and service connection, same scan gate) and, when
+  # it declares a containerPort, started and health-checked in container_validation. One stage, one E2E,
+  # one ZAP. Empty (default) = single image, exactly as before. Preflight checks each entry.
+  # Never include this template twice, never edit it, and never add push-only stages beside it: those
+  # ship images no gate has looked at.
+  #   additionalImages:
+  #     - name: myapp-web              # repository in $(containerRegistry) (lowercase)   — required
+  #       dockerfile: web/Dockerfile   #                                                   — required
+  #       buildContext: web            # default '.'
+  #       containerPort: 80            # optional — omit to build, scan and push only
+  #       healthEndpoint: /            # default: healthEndpoint
+  #       buildArguments: --build-arg VITE_API_BASE_URL=https://$(apiAppFqdn)   # passed to docker build
+  - name: additionalImages
+    type: object
+    default: []
+  # F18 — perf gate thresholds. The JMeter PLANS stay project-owned (perf/*.jmx); only this
+  # evaluation harness ships. perfErrorRatePct = max tolerated % of failed samples; perfP95Ms =
+  # max tolerated 95th-percentile response time (ms). A breach of either fails the perf job.
+  - name: perfErrorRatePct
+    type: number
+    default: 1
+  - name: perfP95Ms
+    type: number
+    default: 1000
+  # v1.37.1: the registry needs a CREDENTIAL, not just a hostname. Before this the job could
+  # not work in any configuration -- empty and the build failed on `/imageName:tag`, set and
+  # the push failed `unauthorized`, because nothing in the pack ever logged in.
+  #
+  # F16 — the registry, image name and service connection are per-ENVIRONMENT and are read as PIPELINE
+  # VARIABLES (like stagingUrl), NOT parameters: set them once in the environment's variable group, and
+  # preflight checks the same variables (DEPLOY_TIER_VARS). Create a Docker Registry service connection
+  # in Project Settings, put its name in `dockerRegistryServiceConnection`, and `containerRegistry` /
+  # `imageName` alongside. The Docker@2 tasks below log in with it; no secret is stored here.
+  - name: healthEndpoint
+    type: string
+    default: '/health'                       # path the smoke test hits to confirm the app is alive
+  - name: healthTimeoutSeconds
+    type: number
+    default: 60                              # max wait for container to pass health check
+  - name: smokeTestScript
+    type: string
+    default: 'pipelines/smoke-test.py'   # PROJECT-OWNED — lives OUTSIDE framework/ (which is overwritten
+                                         # on every update). This is the one gate script the project
+                                         # writes itself (it needs the app's own routes). Override per repo.
+  # T-1.9 — env file for the smoke-test container. The old hardcoded `.env.ci` could NEVER exist
+  # (.gitignore matches `.env.*`) and the fallback silently started the container UNCONFIGURED, so the
+  # smoke test answered a different question. Empty (default) = start with no env file, explicitly.
+  # Set to a real path (exempt it from .gitignore) to inject env; a set-but-missing path fails loudly.
+  - name: smokeEnvFile
+    type: string
+    default: ''
+  # --- Brownfield baseline (empty = strict). Committed file per §12.10; when set, G3 scans the whole
+  #     app but blocks only NEW findings. Active waivers are NOT a committed file — they're generated
+  #     from the §12.11 registry each run by waiver-check.py, so expiry is always live. ---
+  - name: securityBaselineFile
+    type: string
+    default: ''
+  - name: waiverRegistry
+    type: string
+    default: 'framework/agent.md'          # holds the §12.11 table (each project owns its copy)
+  - name: staticEgressPool
+    type: string
+    default: ''                            # G-9 / reachability: fixed-egress pool for jobs that reach
+                                           # staging (ZAP, E2E) or external scanners in a deny-by-default
+                                           # tenant. Empty = Microsoft-hosted. In a fully locked tenant,
+                                           # apply the same conditional pool to the scanner jobs too, and
+                                           # mirror rulesets internally (opengrep --config local). See §8/G-9.
+
+stages:
+  - stage: G3_Deploy
+    displayName: G3 (deploy) — Build, container validation & staging integration
+    dependsOn:
+      - G3_Static
+      - ${{ if ne(parameters.preflightStage, '') }}:
+        - ${{ parameters.preflightStage }}
+    # E3: never on a pull request — this stage builds and pushes an image and drives a real
+    # staging environment. See the same guard on G3_Static.
+    #
+    # ⚠ BRANCH MATCHING MUST BE A RUNTIME `condition:`, NEVER a compile-time `${{ if }}`.
+    # `Build.SourceBranch` is a RUNTIME variable — it is empty during template expansion, so
+    # `${{ if startsWith(variables['Build.SourceBranch'], 'refs/heads/release/') }}` silently
+    # no-ops (the stage vanishes, or never vanishes, and nobody notices). Scope this tier to
+    # release branches by EXTENDING the runtime condition instead:
+    #   condition: and(succeeded(),
+    #                  ne(variables['Build.Reason'], 'PullRequest'),
+    #                  startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+    ${{ if ne(parameters.preflightStage, '') }}:
+      condition: and(in(dependencies.${{ parameters.preflightStage }}.result, 'Succeeded', 'SucceededWithIssues'), ${{ parameters.stageCondition }})
+    ${{ else }}:
+      condition: ${{ parameters.stageCondition }}
+    jobs:
+
+      # ================================================================
+      # Phase B — Build & container validation (post-static-checks)
+      # ================================================================
+      # Builds the Docker image and validates it starts correctly BEFORE
+      # deploying to staging. Catches: broken Dockerfile, missing deps,
+      # bad entrypoint, failed migrations, wrong ports, missing env vars.
+
+      - job: container_build
+        displayName: Docker build + push to registry
+        # TIER SPLIT: this used to be `dependsOn: [sast, oss_deps, secret_scanning]`. Those jobs are
+        # now in the G3_Static stage and ADO job dependencies cannot cross stages — the ordering is
+        # preserved (and strengthened) by this stage's `dependsOn: G3_Static`, which waits for ALL of
+        # them, not just three. No behaviour is lost: a red static tier still blocks the build.
+        condition: succeeded()
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          # Fail on a missing credential with a message that names the parameter. Previously the
+          # job produced `/imageName:tag` and died on a Docker syntax error that told the reader
+          # nothing about what was actually missing.
+          - script: |
+              echo "container_build needs a container registry and an image name."
+              echo "  dockerRegistryServiceConnection: variables['dockerRegistryServiceConnection']"
+              echo "  containerRegistry:               variables['containerRegistry']"
+              echo "  imageName:                       variables['imageName']"
+              echo ""
+              echo "Create a Docker Registry service connection (Project Settings > Service"
+              echo "connections) and pass its name as dockerRegistryServiceConnection, together"
+              echo "with containerRegistry and imageName. See agent.md 12.9."
+              echo ""
+              echo "If this project does not build a container, run the STATIC tier only"
+              echo "(runG3Deploy: false) - it needs none of these."
+              exit 2   # setup error, never a silent pass
+            displayName: Container registry not configured
+            condition: |
+              or(eq(variables['dockerRegistryServiceConnection'], ''),
+                 eq(variables['containerRegistry'], ''),
+                 eq(variables['imageName'], ''))
+
+          # Docker@2 with a service connection does the registry login for us. Raw `docker build`
+          # + `docker push` never could: a hosted agent has no credential of its own.
+          - task: Docker@2
+            displayName: Build Docker image
+            condition: |
+              and(ne(variables['dockerRegistryServiceConnection'], ''),
+                  ne(variables['containerRegistry'], ''),
+                  ne(variables['imageName'], ''))
+            inputs:
+              command: build            # NOT buildAndPush — the scan below must run in between
+              containerRegistry: $(dockerRegistryServiceConnection)
+              repository: $(imageName)
+              dockerfile: ${{ parameters.dockerfilePath }}
+              buildContext: ${{ parameters.buildContext }}
+              tags: |
+                $(Build.BuildId)-$(Build.SourceVersion)
+                latest
+
+          # ----------------------------------------------------------------
+          # v1.37.1: scan the image BEFORE it is pushed (guidelines/devops.md §5.2).
+          # This is the only gate in the pack that inspects OS-level packages inside the image.
+          # It runs on the LOCAL image, so a vulnerable image never reaches the registry.
+          # ----------------------------------------------------------------
+          - ${{ if ne(parameters.containerScanMode, 'not-applicable') }}:
+            - script: |
+                set -euo pipefail
+                IMAGE_TAG="$(Build.BuildId)-$(Build.SourceVersion)"
+                # Docker@2 tags as <registry>/<repository>:<tag>, and the image is LOCAL at this
+                # point -- it has not been pushed yet, which is the whole point of scanning here.
+                IMAGE="$(containerRegistry)/$(imageName):${IMAGE_TAG}"
+                GRYPE_VERSION="${{ parameters.grypeVersion }}"
+                curl -sSfL "https://github.com/anchore/grype/releases/download/${GRYPE_VERSION}/grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz" \
+                  -o grype.tar.gz
+                echo "${{ parameters.grypeChecksum }}  grype.tar.gz" | sha256sum -c - \
+                  || { echo "##vso[task.logissue type=error]the grype download does not match the pinned grypeChecksum (F-G08) — not run."; exit 2; }
+                tar xzf grype.tar.gz grype
+                chmod +x ./grype
+                # --scope all-layers so a package deleted in a later layer is still reported: it is
+                # still in the image and still pullable. grype's exit code does not decide the gate:
+                # container-gate.py does, and it fails loudly (exit 2) if the report is missing or
+                # reshaped. F55 — but say so here when grype itself failed, so the reason is in this
+                # step's log rather than only as "grype.json is not valid JSON" in the next one.
+                GRYPE_RC=0
+                ./grype "docker:${IMAGE}" --scope all-layers -o json --file grype.json || GRYPE_RC=$?
+                if [ "$GRYPE_RC" -ne 0 ]; then
+                  echo "##[warning]grype exited ${GRYPE_RC} — if it wrote no valid report, the container gate below fails (it never passes an unscanned image)."
+                fi
+              displayName: Scan image for OS + library CVEs (Grype)
+
+            - script: |
+                # --baseline / --waivers: scan the WHOLE image, block only NEW findings, and honour
+                # active §12.11 waivers — the same contract as every other adapter. Without this an
+                # existing image with known debt could not adopt the gate at all.
+                # F55 — `warn` is the gate's own --mode, NOT continueOnError on this step. --mode warn
+                # reports findings without blocking, but a gate that could not run (exit 2: no or
+                # unreadable grype report) stays red. continueOnError turned that into a yellow
+                # "succeeded with issues", and the image was pushed with no scan at all.
+                python framework/pipelines/scripts/container-gate.py \
+                  --max-severity "${{ parameters.maxAllowedSeverity }}" \
+                  --report grype.json \
+                  --baseline "${{ parameters.securityBaselineFile }}" \
+                  --waivers waivers-active.json \
+                  --mode "${{ parameters.containerScanMode }}"
+              displayName: Enforce container image gate
+
+          # Push only after the scan has passed. `succeeded()` is what enforces that: a failed
+          # container gate leaves the image local, which is the point of scanning before push.
+          # The versioned tag is pushed on EVERY build (PR or merge) — it is unique per build and
+          # safe to publish.
+          - task: Docker@2
+            displayName: Push versioned image to registry
+            condition: |
+              and(succeeded(),
+                  ne(variables['dockerRegistryServiceConnection'], ''),
+                  ne(variables['containerRegistry'], ''),
+                  ne(variables['imageName'], ''))
+            inputs:
+              command: push
+              containerRegistry: $(dockerRegistryServiceConnection)
+              repository: $(imageName)
+              tags: |
+                $(Build.BuildId)-$(Build.SourceVersion)
+          # F14 — `latest` must NOT move to the registry on PR builds: a blocking-PR configuration
+          # (stageCondition: succeeded()) would otherwise overwrite the shared `latest` tag with
+          # unmerged code. Build.Reason is a RUNTIME variable, so this is a runtime condition:,
+          # never a compile-time ${{ if }} (see the stage-condition note at the top of this file).
+          - task: Docker@2
+            displayName: Push :latest (non-PR builds only)
+            condition: |
+              and(succeeded(),
+                  ne(variables['Build.Reason'], 'PullRequest'),
+                  ne(variables['dockerRegistryServiceConnection'], ''),
+                  ne(variables['containerRegistry'], ''),
+                  ne(variables['imageName'], ''))
+            inputs:
+              command: push
+              containerRegistry: $(dockerRegistryServiceConnection)
+              repository: $(imageName)
+              tags: |
+                latest
+
+          # Item 2 — each additional image goes through the same build -> scan -> gate -> push as the
+          # primary one. They run after it, so a missing registry (the check above exits 2) or a red
+          # primary scan skips them too: nothing reaches the registry unscanned.
+          - ${{ each img in parameters.additionalImages }}:
+            - task: Docker@2
+              displayName: Build image ${{ img.name }}
+              inputs:
+                command: build
+                containerRegistry: $(dockerRegistryServiceConnection)
+                repository: ${{ img.name }}
+                dockerfile: ${{ img.dockerfile }}
+                buildContext: ${{ coalesce(img.buildContext, '.') }}
+                arguments: ${{ coalesce(img.buildArguments, '') }}
+                tags: |
+                  $(Build.BuildId)-$(Build.SourceVersion)
+                  latest
+            - ${{ if ne(parameters.containerScanMode, 'not-applicable') }}:
+              - script: |
+                  set -euo pipefail
+                  IMAGE="$(containerRegistry)/${{ img.name }}:$(Build.BuildId)-$(Build.SourceVersion)"
+                  GRYPE_RC=0
+                  ./grype "docker:${IMAGE}" --scope all-layers -o json \
+                    --file "grype-${{ replace(img.name, '/', '-') }}.json" || GRYPE_RC=$?
+                  if [ "$GRYPE_RC" -ne 0 ]; then
+                    echo "##[warning]grype exited ${GRYPE_RC} on ${IMAGE} — if it wrote no valid report, the gate below fails."
+                  fi
+                displayName: Scan image ${{ img.name }} (Grype)
+              - script: |
+                  python framework/pipelines/scripts/container-gate.py \
+                    --max-severity "${{ parameters.maxAllowedSeverity }}" \
+                    --report "grype-${{ replace(img.name, '/', '-') }}.json" \
+                    --findings-out "container-gate-findings-${{ replace(img.name, '/', '-') }}.json" \
+                    --baseline "${{ parameters.securityBaselineFile }}" \
+                    --waivers waivers-active.json \
+                    --mode "${{ parameters.containerScanMode }}"
+                displayName: Enforce container image gate — ${{ img.name }}
+            - task: Docker@2
+              displayName: Push versioned image ${{ img.name }}
+              inputs:
+                command: push
+                containerRegistry: $(dockerRegistryServiceConnection)
+                repository: ${{ img.name }}
+                tags: |
+                  $(Build.BuildId)-$(Build.SourceVersion)
+            - task: Docker@2
+              displayName: Push ${{ img.name }}:latest (non-PR builds only)
+              condition: |
+                and(succeeded(),
+                    ne(variables['Build.Reason'], 'PullRequest'))
+              inputs:
+                command: push
+                containerRegistry: $(dockerRegistryServiceConnection)
+                repository: ${{ img.name }}
+                tags: |
+                  latest
+          # v1.37.1 SECURITY FIX: this published '.' -- the whole checkout, plus whatever
+          # the build and the staging deploy left in it. Only the build log is wanted; the image itself lives in the registry.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/docker-build-log"
+              for f in container-build.log grype.json container-gate-findings.json \
+                       grype-*.json container-gate-findings-*.json; do
+                [ -e "$f" ] && cp -r "$f" "$(Build.ArtifactStagingDirectory)/docker-build-log/" || true
+              done
+            displayName: Stage docker-build-log
+            condition: always()
+          # F15 — publish the build log even on failure (that is when it is most useful).
+          - publish: "$(Build.ArtifactStagingDirectory)/docker-build-log"
+            artifact: 'docker-build-log'
+            condition: always()
+
+      - job: container_validation
+        displayName: Container health check + smoke test
+        dependsOn: container_build
+        condition: succeeded()
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          # F17 — this job runs on a FRESH agent that never authenticated; container_build's login
+          # does not carry over. Without this, `docker run <private-ACR>/<image>:<tag>` returns
+          # `unauthorized` and the health check / smoke test never run. Mirrors how container_build
+          # authenticates (Docker@2 with the same service connection).
+          - task: Docker@2
+            displayName: Log in to container registry
+            condition: ne(variables['dockerRegistryServiceConnection'], '')
+            inputs:
+              command: login
+              containerRegistry: $(dockerRegistryServiceConnection)
+          - script: |
+              set -euo pipefail
+              # Start container in background, exposing the app's port (F14 — containerPort param).
+              # The actual port is project-specific — override via the containerPort parameter.
+              IMAGE_TAG="$(Build.BuildId)-$(Build.SourceVersion)"
+              IMAGE="$(containerRegistry)/$(imageName):${IMAGE_TAG}"
+              PORT="${{ parameters.containerPort }}"
+              ENVFILE="${{ parameters.smokeEnvFile }}"
+              # T-1.9 — empty = no env file (explicit); set-but-missing = fail, never a silent
+              # fallback that starts the container unconfigured and smoke-tests the wrong thing.
+              if [ -n "$ENVFILE" ]; then
+                if [ ! -f "$ENVFILE" ]; then
+                  echo "##[error]T-1.9: smokeEnvFile '$ENVFILE' is set but does not exist. Provide it (and exempt it from .gitignore) or clear smokeEnvFile."
+                  exit 2
+                fi
+                echo "Starting the smoke-test container with env file: $ENVFILE"
+                docker run -d --name smoke-target -p "${PORT}:${PORT}" --env-file "$ENVFILE" "$IMAGE"
+              else
+                echo "No smokeEnvFile set — starting the container with no env file (explicit)."
+                docker run -d --name smoke-target -p "${PORT}:${PORT}" "$IMAGE"
+              fi
+            displayName: Start container
+          - script: |
+              # Wait for the health endpoint to return 200.
+              TIMEOUT=${{ parameters.healthTimeoutSeconds }}
+              ENDPOINT="${{ parameters.healthEndpoint }}"
+              URL="http://localhost:${{ parameters.containerPort }}${ENDPOINT}"
+              echo "Waiting up to ${TIMEOUT}s for ${URL} ..."
+              ELAPSED=0
+              while [ $ELAPSED -lt $TIMEOUT ]; do
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null || echo "000")
+                if [ "$STATUS" = "200" ]; then
+                  echo "Health check passed (HTTP $STATUS) after ${ELAPSED}s"
+                  exit 0
+                fi
+                sleep 2
+                ELAPSED=$((ELAPSED + 2))
+              done
+              echo "FAILED: health check did not pass within ${TIMEOUT}s (last status: $STATUS)"
+              docker logs smoke-target
+              exit 1
+            displayName: Health check — wait for container to be ready
+          - script: |
+              # Run smoke tests — a small script that hits 2–3 critical endpoints
+              # and verifies they respond (status code + basic shape).
+              # The project provides its own smoke-test.py (it needs the app's routes) — the framework
+              # does NOT ship one; keep it outside framework/ at the smokeTestScript path.
+              python ${{ parameters.smokeTestScript }} \
+                --base-url http://localhost:${{ parameters.containerPort }} \
+                --report smoke-results.json
+            displayName: Smoke test — critical endpoints
+          - script: |
+              docker stop smoke-target && docker rm smoke-target
+            displayName: Teardown container
+            condition: always()
+          # Item 2 — each additional image that declares a containerPort is started and health-checked
+          # too, one at a time (after the primary is torn down, so ports never clash).
+          - ${{ each img in parameters.additionalImages }}:
+            - ${{ if img.containerPort }}:
+              - script: |
+                  set -uo pipefail
+                  IMAGE="$(containerRegistry)/${{ img.name }}:$(Build.BuildId)-$(Build.SourceVersion)"
+                  NAME="smoke-${{ replace(img.name, '/', '-') }}"
+                  PORT="${{ img.containerPort }}"
+                  URL="http://localhost:${PORT}${{ coalesce(img.healthEndpoint, parameters.healthEndpoint) }}"
+                  TIMEOUT=${{ parameters.healthTimeoutSeconds }}
+                  trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+                  docker run -d --name "$NAME" -p "${PORT}:${PORT}" "$IMAGE" || exit 1
+                  echo "Waiting up to ${TIMEOUT}s for ${URL} ..."
+                  ELAPSED=0
+                  while [ $ELAPSED -lt $TIMEOUT ]; do
+                    STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL" 2>/dev/null || echo "000")
+                    if [ "$STATUS" = "200" ]; then
+                      echo "Health check passed for ${IMAGE} (HTTP $STATUS) after ${ELAPSED}s"
+                      exit 0
+                    fi
+                    sleep 2
+                    ELAPSED=$((ELAPSED + 2))
+                  done
+                  echo "FAILED: ${IMAGE} health check did not pass within ${TIMEOUT}s (last status: $STATUS)"
+                  docker logs "$NAME"
+                  exit 1
+                displayName: Health check — ${{ img.name }}
+          # v1.37.1 SECURITY FIX: this published '.' -- the whole checkout, plus whatever
+          # the build and the staging deploy left in it. Only the smoke-test report is wanted.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/smoke-test-results"
+              for f in smoke-results.json; do
+                [ -e "$f" ] && cp -r "$f" "$(Build.ArtifactStagingDirectory)/smoke-test-results/" || true
+              done
+            displayName: Stage smoke-test-results
+            condition: always()
+          - publish: "$(Build.ArtifactStagingDirectory)/smoke-test-results"
+            artifact: 'smoke-test-results'
+            condition: always()
+
+      # ================================================================
+      # Phase C — Staging integration tests (require deployed environment)
+      # ================================================================
+      # Only runs after container validation passes. The validated image
+      # is deployed to staging (project-specific step in agent.md §12.9),
+      # then E2E, perf, and DAST run against the live staging environment.
+
+      - job: e2e_tests
+        displayName: E2E + visual regression (Playwright)
+        dependsOn: [container_validation]
+        # F14 — a custom condition REPLACES ADO's implicit succeeded(), so without it this job ran
+        # against whatever was already on staging even when the build/validation above had failed.
+        condition: and(succeeded(), eq(variables['HasUI'], 'true'))
+        # F26 — bound the job so a hung reporter or a stuck test is killed here rather than running
+        # to the pipeline-level timeout. Raise per project if the suite legitimately runs longer.
+        timeoutInMinutes: 30
+        # G-9: reaches into staging — use the fixed-egress pool in a deny-by-default tenant.
+        pool:
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - task: NodeTool@0
+            inputs: { versionSpec: '${{ parameters.nodeVersion }}' }
+          # F57 — fail early, and say why, when the project has no Playwright set up. Without this,
+          # `npx` fetched an unpinned Playwright which, with no config, picked up every *.test.ts under
+          # the directory — the project's Vitest/Jest unit tests — and failed on them with errors that
+          # say nothing about the real cause. Mirrors the perf job's "no plan" check (F18).
+          - script: |
+              set -euo pipefail
+              WD="${{ parameters.workingDirectory }}"
+              CONFIG=""
+              for c in playwright.config.ts playwright.config.js playwright.config.mjs \
+                       playwright.config.cjs playwright.config.mts playwright.config.cts; do
+                if [ -f "$c" ]; then CONFIG="$c"; fi
+              done
+              if [ -z "$CONFIG" ]; then
+                echo "##[error]F57: the E2E gate is enabled (HasUI=true) but there is no playwright.config.* in '${WD}'."
+                echo "Add the project's Playwright setup there (config + @playwright/test), point workingDirectory at the folder that has it, or unset HasUI."
+                exit 1
+              fi
+              if [ ! -f package.json ] || ! node -e "const p=require('./package.json'); const d={...(p.dependencies||{}), ...(p.devDependencies||{})}; process.exit(d['@playwright/test'] ? 0 : 1)"; then
+                echo "##[error]F57: '${WD}/package.json' does not declare @playwright/test, so the E2E job would run an unpinned Playwright."
+                echo "Add @playwright/test to devDependencies (and the lockfile), or unset HasUI."
+                exit 1
+              fi
+              echo "Playwright set up: ${CONFIG} + @playwright/test in package.json."
+            displayName: Check the project's Playwright setup
+            workingDirectory: ${{ parameters.workingDirectory }}
+          # F27 — install the project's PINNED Playwright + config from its own lockfile, in the UI's
+          # directory (handles a UI living in a subfolder). Without `npm ci` the job ran whatever
+          # global/stale Playwright the agent happened to have, ignoring the project's config.
+          - script: |
+              npm ci
+            displayName: npm ci (install pinned deps)
+            workingDirectory: ${{ parameters.workingDirectory }}
+          # F26 — install only the browser we drive (chromium), not every browser + OS deps. Projects
+          # that need more browsers override this via their own playwright config / this step.
+          - script: |
+              npx --no-install playwright install --with-deps chromium   # F57 — the project's pinned copy, never a fetched one
+            displayName: Install Playwright browser (chromium)
+            workingDirectory: ${{ parameters.workingDirectory }}
+          # F26 — Azure DevOps sets TF_BUILD, not CI, so Playwright's html reporter would open a
+          # report server and block FOREVER on the first failure: force CI=true. JUnit needs an
+          # explicit output FILE (bare `--reporter=junit` writes XML to stdout, so PublishTestResults
+          # finds nothing) — PLAYWRIGHT_JUNIT_OUTPUT_NAME gives it one that the publish pattern matches.
+          - script: |
+              npx --no-install playwright test --reporter=junit,line
+            displayName: Run Playwright against staging
+            workingDirectory: ${{ parameters.workingDirectory }}
+            env:
+              BASE_URL: $(stagingUrl)
+              CI: 'true'
+              PLAYWRIGHT_JUNIT_OUTPUT_NAME: junit-results.xml
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFiles: '**/junit-results.xml'
+              searchFolder: '${{ parameters.workingDirectory }}'
+              testRunTitle: 'Playwright E2E (staging)'
+            condition: succeededOrFailed()
+          - publish: '${{ parameters.workingDirectory }}/playwright-report'
+            artifact: 'playwright-report'
+            condition: succeededOrFailed()
+
+      - job: perf_tests
+        displayName: Load / perf (JMeter)
+        dependsOn: [container_validation]
+        # F14 — a custom condition REPLACES ADO's implicit succeeded(), so without it this job ran
+        # against whatever was already on staging even when the build/validation above had failed.
+        condition: and(succeeded(), eq(variables['HasPerfSLO'], 'true'))
+        # G-9: JMeter drives load against staging ($(stagingUrl)) — use the fixed-egress pool in a
+        # deny-by-default tenant, same as e2e_tests and dast_zap (otherwise it hangs with no diagnosis).
+        pool:
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - script: |
+              set -euo pipefail
+              sudo apt-get update && sudo apt-get install -y jmeter
+
+              # F18 — the JMeter PLANS are project-owned (perf/*.jmx); only this run+evaluate harness
+              # ships. If the perf gate is ON (HasPerfSLO=true) but no plan exists, that is a RED gate,
+              # not a green no-op — mirroring how the E2E gate fails on zero tests. The old
+              # `for jmx in perf/*.jmx` silently matched the literal glob and exited 0.
+              shopt -s nullglob
+              plans=(perf/*.jmx)
+              if [ ${#plans[@]} -eq 0 ]; then
+                echo "##[error]F18: perf gate is enabled (HasPerfSLO=true) but no perf/*.jmx plan was found."
+                echo "Add at least one JMeter plan under perf/, or disable the perf gate (unset HasPerfSLO)."
+                exit 1
+              fi
+
+              ERR_MAX="${{ parameters.perfErrorRatePct }}"
+              P95_MAX="${{ parameters.perfP95Ms }}"
+              fail=0
+              for jmx in "${plans[@]}"; do
+                jtl="results-$(basename "$jmx").jtl"
+                jmeter -n -t "$jmx" -l "$jtl" -JTARGET_HOST=$(stagingUrl)
+
+                # F18 — evaluate the .jtl (default CSV: a header row then one row per sample, with an
+                # `elapsed` column in ms and a `success` true/false column). A missing/empty result,
+                # an error rate over perfErrorRatePct, or a p95 over perfP95Ms fails the gate.
+                if [ ! -s "$jtl" ]; then
+                  echo "##[error]F18: $jmx produced no results ($jtl missing or empty)."
+                  fail=1
+                  continue
+                fi
+                ecol=$(head -1 "$jtl" | awk -F',' '{for(i=1;i<=NF;i++) if($i=="elapsed") print i}')
+                scol=$(head -1 "$jtl" | awk -F',' '{for(i=1;i<=NF;i++) if($i=="success") print i}')
+                if [ -z "$ecol" ] || [ -z "$scol" ]; then
+                  echo "##[error]F18: $jtl is not a recognised JMeter CSV result (no elapsed/success columns)."
+                  fail=1
+                  continue
+                fi
+                total=$(tail -n +2 "$jtl" | wc -l | tr -d ' ')
+                if [ "$total" -eq 0 ]; then
+                  echo "##[error]F18: $jmx recorded 0 samples — the plan ran nothing against staging."
+                  fail=1
+                  continue
+                fi
+                bad=$(tail -n +2 "$jtl" | awk -F',' -v s="$scol" 'tolower($s)!="true"{c++} END{print c+0}')
+                p95=$(tail -n +2 "$jtl" | awk -F',' -v e="$ecol" '{print $e}' | sort -n | \
+                      awk '{a[NR]=$1} END{ idx=int(0.95*NR); if(idx<1)idx=1; print a[idx] }')
+                errpct=$(awk -v b="$bad" -v t="$total" 'BEGIN{ printf "%.4f", (b/t)*100 }')
+                echo "Plan $jmx: ${total} samples, error rate ${errpct}% (max ${ERR_MAX}%), p95 ${p95}ms (max ${P95_MAX}ms)"
+                if awk -v e="$errpct" -v m="$ERR_MAX" 'BEGIN{ exit !(e>m) }'; then
+                  echo "##[error]F18: $jmx error rate ${errpct}% exceeds ${ERR_MAX}%"; fail=1
+                fi
+                if awk -v p="$p95" -v m="$P95_MAX" 'BEGIN{ exit !(p>m) }'; then
+                  echo "##[error]F18: $jmx p95 ${p95}ms exceeds ${P95_MAX}ms"; fail=1
+                fi
+              done
+              if [ "$fail" -ne 0 ]; then
+                echo "##[error]F18: perf gate FAILED — one or more thresholds breached (see above)."
+                exit 1
+              fi
+              echo "Perf gate passed: all plans within thresholds."
+            displayName: Run JMeter scenarios against staging + evaluate thresholds
+            env:
+              stagingUrl: $(stagingUrl)
+          # v1.37.1 SECURITY FIX: this published '.' -- the whole checkout, plus whatever
+          # the build and the staging deploy left in it. Only the JMeter result files and its log are wanted.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/perf-results"
+              for f in results-*.jtl jmeter.log; do
+                [ -e "$f" ] && cp -r "$f" "$(Build.ArtifactStagingDirectory)/perf-results/" || true
+              done
+            displayName: Stage perf-results
+            condition: always()
+          # F15 — publish perf results even on failure (that is when they explain the breach).
+          - publish: "$(Build.ArtifactStagingDirectory)/perf-results"
+            artifact: 'perf-results'
+            condition: always()
+
+      - job: dast_zap
+        displayName: OWASP ZAP (DAST)
+        dependsOn: [container_validation]
+        # F14 — a custom condition REPLACES ADO's implicit succeeded(), so without it this job ran
+        # against whatever was already on staging even when the build/validation above had failed.
+        condition: and(succeeded(), eq(variables['HasRunningApp'], 'true'))
+        # G-9: ZAP connects INTO staging — use the fixed-egress pool (allowlisted on staging ingress)
+        # in a deny-by-default tenant.
+        pool:
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - script: |
+              # Note: `owasp/zap2docker-stable` was deprecated by the ZAP project in 2023.
+              # The current official image is `zaproxy/zap-stable` (Docker Hub) or
+              # `ghcr.io/zaproxy/zaproxy:stable` (GHCR). zap-baseline.py path inside the
+              # container is unchanged.
+              # v1.37.1: `zap-stable` floats -- it tracks the latest stable release. zap-gate.py
+              # parses this scanner's JSON, so it is pinned like the others.
+              # T-1.8 — a digest, when set, wins over the mutable tag.
+              # F-G08 — the digest is required: a tag is mutable, so the scanner could change under the gate.
+              if [ -z "${{ parameters.zapDigest }}" ]; then
+                echo "##vso[task.logissue type=error]zapDigest is empty — pin ZAP by digest (scanner-pins.json)."
+                exit 2
+              fi
+              ZAP_REF="zaproxy/zap-stable@${{ parameters.zapDigest }}"
+              # decision 7 — baseline (passive) by default; full (active OWASP Top 10) on a disposable env.
+              ZAP_SCRIPT="zap-baseline.py"
+              if [ "${{ parameters.zapScanMode }}" = "full" ]; then
+                ZAP_SCRIPT="zap-full-scan.py"
+                echo "ZAP: ACTIVE full scan — this mutates state; the target must be a disposable environment."
+              fi
+              # F56 — a dedicated working directory ZAP can WRITE. ZAP runs as its own user inside the
+              # container and could not write into the agent's checkout ("Unable to copy yaml file to
+              # /zap/wrk/zap.yaml [Errno 13] Permission denied", "Job report failed to generate
+              # report"), so no report was ever produced or published. The rule config is copied in
+              # because ZAP reads `-c` relative to /zap/wrk.
+              mkdir -p zap-wrk
+              cp framework/pipelines/zap-baseline.conf zap-wrk/zap-baseline.conf
+              chmod -R a+rwX zap-wrk
+              # F56 — ZAP's own exit code does NOT decide the gate (0 clean · 1 a FAIL rule hit · 2 WARN
+              # only · 3 ZAP itself failed). Letting 1 end this step skipped zap-gate.py, so no DAST
+              # finding could ever be baselined or waived (§12.10 / §12.11). zap-gate.py decides; this
+              # step fails only when ZAP itself failed or wrote no report.
+              ZAP_RC=0
+              docker run -v "$(pwd)/zap-wrk":/zap/wrk/:rw -t "$ZAP_REF" \
+                "$ZAP_SCRIPT" -t $STAGING_URL \
+                -c zap-baseline.conf \
+                -J zap-report.json \
+                -r zap-report.html || ZAP_RC=$?
+              echo "ZAP exited ${ZAP_RC} (0 clean, 1 FAIL rule hit, 2 WARN only, 3 ZAP error); zap-gate.py decides."
+              if [ "$ZAP_RC" -ge 3 ] || [ ! -s zap-wrk/zap-report.json ]; then
+                echo "##[error]ZAP produced no usable report (exit ${ZAP_RC}) — the DAST gate cannot run." >&2
+                exit 2
+              fi
+              cp zap-wrk/zap-report.json .
+              [ -f zap-wrk/zap-report.html ] && cp zap-wrk/zap-report.html . || true
+            displayName: ZAP scan (baseline | full)
+            env:
+              STAGING_URL: $(stagingUrl)
+          - script: |
+              python framework/pipelines/scripts/waiver-check.py \
+                --registry "${{ parameters.waiverRegistry }}" --export waivers-active.json   # F-G03: a failure stops the job — an incomplete, expired or over-renewed waiver
+              python framework/pipelines/scripts/zap-gate.py \
+                --max-severity "${{ parameters.maxAllowedSeverity }}" \
+                --report zap-report.json \
+                --conf framework/pipelines/zap-baseline.conf \
+                --baseline "${{ parameters.securityBaselineFile }}" \
+                --waivers waivers-active.json
+            displayName: Enforce ZAP severity gate
+          # v1.37.1 SECURITY FIX: this published '.' -- the whole checkout, plus whatever
+          # the build and the staging deploy left in it. Only the ZAP report and the gate findings are wanted.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/zap-reports"
+              for f in zap-report.json zap-gate-findings.json zap-report.html; do
+                [ -e "$f" ] && cp -r "$f" "$(Build.ArtifactStagingDirectory)/zap-reports/" || true
+              done
+            displayName: Stage zap-reports
+            condition: always()
+          - publish: "$(Build.ArtifactStagingDirectory)/zap-reports"
+            artifact: 'zap-reports'
+            condition: always()
+
+      # Production deploy is project-specific (agent.md §12.9) and gated by a manual approver.
+      # It depends on G3 succeeding entirely.
+
+# Gate semantics (deploy tier):
+#   - Container must build, start, pass health check, and survive smoke tests before staging deploy.
+#   - E2E (Playwright) and load/perf (JMeter) run against staging — they need deployed infra.
+#   - Any ZAP finding at or above ${{ parameters.maxAllowedSeverity }} blocks.
+#   - Manual approver gate (project-configured) is required after G3 green before prod deploy.

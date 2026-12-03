@@ -1,0 +1,944 @@
+# framework/pipelines/azure-pipelines.g1.yml
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────┐
+# │ THIS IS A STAGE *TEMPLATE*, not a ready-to-run pipeline. It references scripts under     │
+# │ framework/pipelines/scripts/ — ALL of which SHIP runnable (incl. `flake-check.py`).      │
+# │ Only `smoke-test.py` (G3) is project-owned. See scripts/README.md.                       │
+# │                                                                                          │
+# │ MULTI-COMPONENT REPOS: list every requirements file in `requirementsFiles` and point     │
+# │ `nodeWorkingDirectory` at the folder holding package.json (default: the repo root). Fork  │
+# │ G1 into per-component jobs ONLY when components need different runtimes, marker sets or   │
+# │ coverage floors — the one sanctioned fork (Rex flags it at onboarding). agent.md §12.15.  │
+# └───────────────────────────────────────────────────────────────────────────────────────┘
+#
+# G1 — Unit, integration & contract tests (on commit).
+# Imported into a project's azure-pipelines.yml as a stage template.
+#
+# Runs: unit tests, integration tests, contract tests, coverage gate, flake detection — for each
+# stack detected in the checkout: Python (Pytest), JS/TS (Jest/Vitest), Java (JUnit via Maven or
+# Gradle, JaCoCo coverage) and .NET (xUnit/NUnit/MSTest via `dotnet test`, coverlet coverage).
+# Does NOT run: E2E (Playwright) or load/perf (JMeter) — those require a deployed
+# environment and run in G3 after staging deploy.
+#
+# Project overrides live in agent.md §12.5 (testing) and §12.9 (deployment).
+# Coverage threshold: editorial default 80% on CHANGED LINES (coverageScope=changed, enforced by
+# diff-cover); raise the threshold or switch to whole-repo (coverageScope=all) via §12.5.
+
+parameters:
+  - name: pythonVersion
+    type: string
+    default: '3.12'
+  - name: nodeVersion
+    type: string
+    default: '24.x'
+  # F4 — the list of requirements files to install before the unit tests. Default is the single root
+  # requirements.txt (unchanged single-component behaviour); a multi-component repo lists each file
+  # (e.g. [ 'requirements.txt', 'services/api/requirements.txt' ]) so it doesn't have to fork G1.
+  - name: requirementsFiles
+    type: object
+    default: [ 'requirements.txt' ]
+  # prev-37 — where the JS/TS project lives (its package.json + lockfile). Default '.' = the repo root
+  # (unchanged single-component behaviour). A UI in a subfolder (e.g. 'frontend') sets it so detection,
+  # `npm ci`, the tests and the coverage report all run there — forcing HasNode=true alone still ran
+  # `npm ci` at the root, which has no package.json. See agent.md §12.15.
+  - name: nodeWorkingDirectory
+    type: string
+    default: '.'
+  # Java — the folder holding pom.xml / build.gradle(.kts) (default: the repo root), the JDK the build
+  # runs on, and the JaCoCo agent attached to the test run (scanner-pins.json). JaCoCo is attached from
+  # the command line (Maven) or an init script (Gradle), so a build that does not declare it still
+  # yields the XML report the coverage gate reads.
+  - name: javaWorkingDirectory
+    type: string
+    default: '.'
+  - name: javaVersion
+    type: string
+    default: '21'
+  - name: jacocoVersion
+    type: string
+    default: '0.8.14'                      # see framework/pipelines/scanner-pins.json
+  # .NET — the folder `dotnet test` runs in (default: the repo root) and the SDK. Coverage is coverlet's
+  # "XPlat Code Coverage" collector, which the TEST PROJECT references (`coverlet.collector`, in every
+  # `dotnet new xunit|nunit|mstest` template) — the project's own pin, like eslint in node_modules.
+  - name: dotnetWorkingDirectory
+    type: string
+    default: '.'
+  - name: dotnetVersion
+    type: string
+    default: '10.x'
+  - name: coverageThreshold
+    type: number
+    default: 80                            # editorial default — see agent.md §6 for provenance
+  - name: coverageScope
+    type: string
+    default: 'changed'                     # changed | all — §6/§12.10: brownfield gates CHANGED lines only.
+    values: [ 'changed', 'all' ]           # 'changed' = diff-cover vs the PR target branch (default).
+  - name: pytestMarkers
+    type: string
+    default: 'unit or integration or contract'  # CI-safe set = every layer the sdlc-write-tests skill says runs in G1.
+                                           # v1.39.2: `contract` was missing, so contract tests never ran and
+                                           # were counted as CI-deferred (failing the shrink-only check once a
+                                           # registry exists). Brownfield triage narrows this via §12.5 so a
+                                           # CI-deferred inherited suite doesn't block G1 (see tess-qa-buddy.md).
+                                           # "CI-deferred" ≠ §6 "flake-quarantine" (which blocks merge after 24h).
+  # F38 — test paths kept OUT of G1, passed to pytest as `--ignore` (`--ignore-glob` for an entry with
+  # `*`, `?` or `[`). The only way to defer a test file that FAILS AT IMPORT (a dependency missing in CI,
+  # the commonest reason an inherited test is not CI-ready): such a file yields no test for a marker to
+  # deselect, and its collection error stops the whole run. Each path is CI-deferred like a test — counted,
+  # and with excludedTestsFile set it must have a registry row (a path row covers every test under it).
+  - name: pytestIgnorePaths
+    type: object
+    default: []
+  - name: excludedTestsFile
+    type: string
+    default: ''                            # §12.10 excluded_tests_file (markdown registry). When set, the
+                                           # CI-deferred set is ENFORCED shrink-only (deferred-tests-check.py):
+                                           # a new deferral not in the registry, or an expired row, fails G1.
+                                           # Empty = report the count only (no registry yet).
+  # --- Secret detection (C6). Moved from G3 to G1 so a committed credential is caught ON THE PULL
+  #     REQUEST — before G2 transmits the diff and before merge. gitleaks (Level D, no licence) is the
+  #     default; ADO Advanced Security Secret Protection is the licensed option. §8: the CAPABILITY is
+  #     mandatory, the TOOL is a choice. ---
+  - name: secretScanner
+    type: string
+    default: 'gitleaks'
+    values: [ 'gitleaks', 'advanced-security' ]
+  - name: secretScanMode
+    type: string
+    default: 'enforce'                      # enforce | warn (onboarding) | not-applicable
+    values: [ 'enforce', 'warn', 'not-applicable' ]
+  - name: gitleaksVersion
+    type: string
+    default: 'v8.21.2'                      # see framework/pipelines/scanner-pins.json
+  # T-1.8 — a digest wins over the mutable tag. F33 — shipped pinned (the OCI index of v8.21.2, linux
+  # amd64 + arm64), so adopters no longer have to resolve it. Bump it WITH gitleaksVersion: G1 fails if
+  # the two disagree. Set '' to run the tag instead.
+  - name: gitleaksDigest
+    type: string
+    default: 'sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46'
+  - name: gitleaksConfig
+    type: string
+    # F7 — gitleaks' built-in rules miss several shapes common in Azure/.NET repos (88-char base64
+    # storage keys, AccountKey=/SharedAccessKey= connection-string fragments). This config EXTENDS the
+    # defaults with those shapes; it does not replace them. Point at a project copy to add your own.
+    default: 'framework/pipelines/gitleaks.toml'
+  - name: secretHistoryScan
+    type: boolean
+    default: false                         # false = scan the working tree (per-PR); true = full git
+                                           # history (run once at onboarding to catch already-committed secrets)
+  - name: securityBaselineFile
+    type: string
+    default: ''                            # brownfield baseline (empty = strict) — §12.10
+  - name: waiverRegistry
+    type: string
+    default: 'framework/agent.md'          # §12.11 registry; active waivers are exported per run
+  - name: staticEgressPool
+    type: string
+    default: ''                            # G-9 fixed-egress pool for the gitleaks image pull
+
+stages:
+  - stage: G1
+    displayName: G1 — Unit, integration & contract tests
+    jobs:
+
+      # ------------------------------------------------------------------
+      # T-0 — detect the stack so the test jobs actually run.
+      # ------------------------------------------------------------------
+      # HasPython / HasNode were referenced by every test job's condition but SET by nothing, so
+      # both unit-test jobs were skipped and G1 went green having executed no tests. This job detects
+      # the stack from the checkout and publishes the flags as OUTPUT variables the jobs below (and
+      # G2's lint jobs) consume. An explicitly-set pipeline variable (HasPython / HasNode / HasJava /
+      # HasDotnet) wins, so a team can force any of them on or off. `assert_tests_ran` (bottom of the
+      # stage) fails G1 if ALL of them end up false.
+      #
+      # v1.39.4 — the pack's own files are not the project's stack. Setup copies ~27 Python scripts
+      # into framework/, so `find -name '*.py'` made every adopter a Python project: a Java or .NET
+      # repo got HasPython=true and failed at `pip install -r requirements.txt` (or pytest exit 5, no
+      # tests collected). framework/ and .claude/ are pruned from every search.
+      - job: detect_stack
+        displayName: Detect stack (sets HasPython / HasNode / HasJava / HasDotnet)
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 1
+          - bash: |
+              set -euo pipefail
+              # The pack (framework/), the Claude Code config (.claude/) and git's own store are never
+              # the project's stack.
+              PRUNE=( -path ./.git -prune -o -path ./framework -prune -o -path ./.claude -prune -o )
+              # An explicit pipeline variable overrides detection (ADO maps HasPython -> $HASPYTHON).
+              if [ -n "${HASPYTHON:-}" ]; then
+                HASPY="${HASPYTHON}"
+              elif [ -f pyproject.toml ] || ls requirements*.txt >/dev/null 2>&1 \
+                   || [ -f setup.py ] || [ -f setup.cfg ] \
+                   || [ -n "$(find . "${PRUNE[@]}" -name '*.py' -print -quit)" ]; then
+                HASPY=true
+              else
+                HASPY=false
+              fi
+              if [ -n "${HASNODE:-}" ]; then
+                HASND="${HASNODE}"
+              elif [ -f "${{ parameters.nodeWorkingDirectory }}/package.json" ]; then
+                HASND=true
+              else
+                HASND=false
+              fi
+              JWD="${{ parameters.javaWorkingDirectory }}"
+              if [ -n "${HASJAVA:-}" ]; then
+                HASJV="${HASJAVA}"
+              elif [ -f "$JWD/pom.xml" ] || [ -f "$JWD/build.gradle" ] || [ -f "$JWD/build.gradle.kts" ]; then
+                HASJV=true
+              else
+                HASJV=false
+              fi
+              if [ -n "${HASDOTNET:-}" ]; then
+                HASDN="${HASDOTNET}"
+              elif [ -n "$(find "${{ parameters.dotnetWorkingDirectory }}" "${PRUNE[@]}" \
+                       \( -name '*.sln' -o -name '*.slnx' -o -name '*.csproj' -o -name '*.fsproj' \) -print -quit)" ]; then
+                HASDN=true
+              else
+                HASDN=false
+              fi
+              echo "Detected: HasPython=${HASPY}  HasNode=${HASND}  HasJava=${HASJV}  HasDotnet=${HASDN}"
+              echo "##vso[task.setvariable variable=HasPython;isOutput=true]${HASPY}"
+              echo "##vso[task.setvariable variable=HasNode;isOutput=true]${HASND}"
+              echo "##vso[task.setvariable variable=HasJava;isOutput=true]${HASJV}"
+              echo "##vso[task.setvariable variable=HasDotnet;isOutput=true]${HASDN}"
+            name: detect
+            displayName: Detect Python / Node / Java / .NET from the checkout
+
+      - job: unit_tests_python
+        displayName: Unit + integration (Pytest)
+        dependsOn: detect_stack
+        condition: eq(dependencies.detect_stack.outputs['detect.HasPython'], 'true')
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }
+          - checkout: self
+            fetchDepth: 0                      # diff-cover needs history to compare against the base branch
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch the base-branch history while authenticated, then REMOVE the token from
+              # .git/config BEFORE any PR-authored code runs. `pip install` executes requirements.txt
+              # and pytest executes the PR's tests; if the credential is still present, that untrusted
+              # code can read the ADO token. One fetch here means the later gate steps need none.
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]T-1.5: an auth header is still present in .git/config after the drop."
+                exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - script: |
+              python -m pip install --upgrade pip
+              # F4 — install each configured requirements file (default: the single root
+              # requirements.txt). A multi-component repo lists several via requirementsFiles.
+              for req in ${{ join(' ', parameters.requirementsFiles) }}; do
+                pip install -r "$req"
+              done
+              # E4: install the test RUNNER without gratuitously upgrading a dep the project already pins
+              # (--upgrade-strategy only-if-needed) — a genuine incompatibility then surfaces as a real
+              # project conflict, not one the framework manufactured. diff-cover is NOT installed here:
+              # it needs only coverage.xml, never the project, so it runs fully ISOLATED via `pipx run`
+              # at the coverage gate below — its (large) dependency tree can't collide with project pins.
+              pip install --upgrade-strategy only-if-needed pytest pytest-cov pytest-xdist
+            displayName: Install (test runner; diff-cover runs isolated)
+          - script: |
+              # Collect the inherited tests OUTSIDE the CI-safe set (brownfield triage / §12.10) as stable
+              # node ids — these are CI-deferred, not silently dropped. Publish the count, and when an
+              # excluded_tests_file registry is configured, ENFORCE shrink-only against the TARGET branch's
+              # committed registry (a count can't enforce the invariant — B4).
+              # F38 — two more kinds of deferral are counted: the pytestIgnorePaths, and test files that
+              # FAIL AT IMPORT. The latter yield no node id, and their `ERROR <path>` lines used to be
+              # dropped by the `grep '::'` below, so they never reached the count.
+              IGNORE_ARGS=()
+              : > ci-deferred-ignored.txt
+              set -f                               # a glob entry is pytest's to expand, not bash's
+              for p in ${{ join(' ', parameters.pytestIgnorePaths) }}; do
+                case "$p" in
+                  *[\*\?\[]*) IGNORE_ARGS+=("--ignore-glob=$p") ;;
+                  *)          IGNORE_ARGS+=("--ignore=$p") ;;
+                esac
+                echo "$p" >> ci-deferred-ignored.txt
+              done
+              set +f
+              pytest --collect-only -q "${IGNORE_ARGS[@]}" -m "not (${{ parameters.pytestMarkers }})" \
+                > ci-deferred-raw.txt 2>/dev/null || true
+              grep -E '^[^[:space:]]+::' ci-deferred-raw.txt > ci-deferred-collected.txt || true
+              grep -E '^ERROR ' ci-deferred-raw.txt | awk '{print $2}' | sort -u > ci-deferred-errors.txt || true
+              EXCLUDED=$(grep -c '::' ci-deferred-collected.txt || true)
+              IGNORED=$(grep -c . ci-deferred-ignored.txt || true)
+              ERRORS=$(grep -c . ci-deferred-errors.txt || true)
+              echo "##[section]CI-safe set: '${{ parameters.pytestMarkers }}'  —  tests deferred from G1: ${EXCLUDED}  ·  ignored paths: ${IGNORED}  ·  test files failing at import: ${ERRORS}"
+              if [ "${ERRORS}" -gt 0 ]; then
+                echo "##[warning]F38 — ${ERRORS} test file(s) fail at import. pytest stops the whole G1 run at collection on these, whatever pytestMarkers says; add each to pytestIgnorePaths (and to the registry): $(tr '\n' ' ' < ci-deferred-errors.txt)"
+              fi
+              echo "##vso[task.setvariable variable=g1ExcludedTests]${EXCLUDED}"
+              echo "##vso[task.setvariable variable=g1IgnoredPaths]${IGNORED}"
+              echo "##vso[task.setvariable variable=g1CollectionErrors]${ERRORS}"
+              REG="${{ parameters.excludedTestsFile }}"
+              # v1.37.1: `$(System.PullRequest.TargetBranch)` is an ADO macro AND a bash
+              # command substitution. When the macro is undefined (any non-PR build) ADO
+              # leaves it literal and bash tries to RUN it -> 'command not found' in the
+              # log. Read ADO's env var instead; it is empty rather than executable.
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              if [ -n "$REG" ] && [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+                # The base branch was already fetched (authenticated) right after checkout (T-1.5),
+                # so no fetch here — the credential is gone by now and this one would fail anyway.
+                python framework/pipelines/scripts/deferred-tests-check.py \
+                  --registry "$REG" --collected ci-deferred-collected.txt --compare-branch "$BASE" \
+                  --ignored ci-deferred-ignored.txt --collection-errors ci-deferred-errors.txt
+              elif [ -n "$REG" ]; then
+                echo "Not a PR build (no target branch) — shrink-only enforcement runs on PRs only."
+              else
+                echo "No excludedTestsFile set — reporting the count only (no shrink-only enforcement yet)."
+              fi
+            displayName: Report + enforce CI-deferred tests (shrink-only)
+            condition: always()
+          - script: |
+              # Run the CI-safe set. No --maxfail: collect ALL failures, not just the first, so triage
+              # sees the whole picture. --cov=. measures the repo; the GATE is applied below by scope.
+              # F38 — the same pytestIgnorePaths as the deferral count above.
+              IGNORE_ARGS=()
+              set -f
+              for p in ${{ join(' ', parameters.pytestIgnorePaths) }}; do
+                case "$p" in
+                  *[\*\?\[]*) IGNORE_ARGS+=("--ignore-glob=$p") ;;
+                  *)          IGNORE_ARGS+=("--ignore=$p") ;;
+                esac
+              done
+              set +f
+              pytest \
+                --cov=. \
+                --cov-report=xml \
+                --cov-report=term-missing \
+                --junitxml="$(Agent.TempDirectory)/g1-results/pytest.xml" \
+                -n auto \
+                "${IGNORE_ARGS[@]}" \
+                -m "${{ parameters.pytestMarkers }}"
+            displayName: Run Pytest (unit + integration)
+          - bash: |
+              mkdir -p "$(Agent.TempDirectory)/g1-results"
+              ls -1 "$(Agent.TempDirectory)/g1-results" || true
+            displayName: Collect the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - publish: $(Agent.TempDirectory)/g1-results
+            artifact: g1-results-python
+            displayName: Publish the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - script: |
+              # Coverage GATE. Default (brownfield-safe): enforce ${{ parameters.coverageThreshold }}%
+              # on CHANGED lines only, via diff-cover vs the PR target branch — matches §6/§12.10 and
+              # resolves the old --cov=. contradiction (whole-repo gate vs "changed lines" doctrine).
+              SCOPE="${{ parameters.coverageScope }}"
+              if [ "$SCOPE" = "all" ]; then
+                echo "Coverage scope: whole repository (>= ${{ parameters.coverageThreshold }}%)."
+                coverage report --fail-under=${{ parameters.coverageThreshold }}
+              else
+                # Read ADO's env var, not the `$(System.PullRequest.TargetBranch)` macro: on a non-PR
+                # build the macro is left literal and bash tries to RUN it as a command substitution.
+                TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+                # F24 — non-PR builds: origin/HEAD is often unset on ADO's detached checkout, so
+                # diff-cover compared against a bad ref. Use HEAD~1 (the last commit) per §12.1; a
+                # parent-less first commit has no changed-line delta to gate, so skip.
+                if [ -n "$TB" ]; then
+                  BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+                elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                  BASE="HEAD~1"
+                else
+                  echo "No PR target and no parent commit — no changed-line delta to gate; skipping."; exit 0
+                fi
+                echo "Coverage scope: changed lines vs ${BASE} (>= ${{ parameters.coverageThreshold }}%)."
+                # Base already fetched after checkout (T-1.5); the credential is gone, so no fetch here.
+                # diff-cover runs ISOLATED (pipx) — it reads coverage.xml only, never imports the project,
+                # so its dependency tree can't collide with the project's pins (E4).
+                pipx run diff-cover coverage.xml --compare-branch="${BASE}" \
+                  --fail-under=${{ parameters.coverageThreshold }}
+              fi
+            displayName: Enforce coverage gate (changed lines by default)
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/coverage.xml'
+
+      - job: unit_tests_js
+        displayName: Unit (Jest / Vitest / ng test)
+        dependsOn: detect_stack
+        condition: eq(dependencies.detect_stack.outputs['detect.HasNode'], 'true')
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # diff-cover needs history to compare against the base branch
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch the base branch while authenticated, then drop the token BEFORE npm ci
+              # runs package.json scripts (PR-authored code).
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]T-1.5: an auth header is still present in .git/config after the drop."
+                exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - task: NodeTool@0
+            inputs: { versionSpec: '${{ parameters.nodeVersion }}' }
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }   # diff-cover is a pip tool (run isolated below)
+          - script: |
+              npm ci
+              # Emit cobertura so the SAME changed-lines gate applies to JS/TS as to Python. Do NOT set
+              # a whole-repo Jest --coverageThreshold here — that's the brownfield day-one failure we fixed.
+              # F25 — Jest and Vitest spell the coverage reporter flags differently: Jest uses
+              # --coverageReporters=<name> (repeatable), Vitest uses dot-notation --coverage.reporter=<name>
+              # and rejects the Jest form ("Unknown option '--coverageReporters'"). Detect the runner from
+              # package.json and pass the matching flags. Both keep cobertura for the changed-lines gate below.
+              # v1.39.4 — an Angular CLI workspace runs its tests through `ng test`, whose builder has its
+              # own flags: an Angular project with Vitest (the CLI default since v21) has "vitest" in
+              # package.json, so it took the Vitest branch and `ng test` rejected --coverage.reporter.
+              # The Angular builders are checked first. The unit-test builder takes --coverage-reporters;
+              # the Karma builder takes --code-coverage and its reporters from karma.conf.js (which must
+              # list cobertura). An Angular workspace on Jest (a custom builder) falls through to Jest.
+              # F-G11 — a JUnit report per runner is the AC evidence G1's ac_coverage job reads.
+              # v1.42.0 — the Angular builders write it too: the unit-test builder with its own junit reporter, Karma
+              # with karma-junit-reporter (installed for this run only) added by a wrapper around the project's config.
+              if [ -f angular.json ] && grep -qE '"builder": *"@angular/build:unit-test"' angular.json; then
+                npx ng test --watch=false --coverage --coverage-reporters=text-summary --coverage-reporters=cobertura \
+                  --reporters=default --reporters=junit --output-file="$(Agent.TempDirectory)/g1-results/ng-unit-test.xml"
+              elif [ -f angular.json ] && grep -qE '"builder": *"@angular(-devkit)?/build(-angular)?:karma"' angular.json; then
+                npm install --no-save --no-audit --no-fund karma-junit-reporter@2 >/dev/null   # this run only
+                kconf() { grep -oE '"karmaConfig": *"[^"]+"' angular.json | head -1 | sed -E 's/.*: *"([^"]+)"/\1/'; }
+                KCONF=$(kconf)
+                if [ -z "$KCONF" ] || [ ! -f "$KCONF" ]; then
+                  # No karma config of its own: let the CLI write its default one (in this checkout only).
+                  [ -f karma.conf.js ] || npx ng generate config karma >/dev/null || true
+                  KCONF=$(kconf); { [ -n "$KCONF" ] && [ -f "$KCONF" ]; } || KCONF=karma.conf.js
+                fi
+                cat > karma.g1.conf.js <<KARMA
+              const base = require('./$KCONF');
+              module.exports = function (config) {
+                base(config);
+                config.set({
+                  plugins: [...(config.plugins || []), require('karma-junit-reporter')],
+                  reporters: Array.from(new Set([...(config.reporters || ['progress']), 'junit'])),
+                  junitReporter: { outputDir: '$(Agent.TempDirectory)/g1-results', outputFile: 'karma.xml', useBrowserName: false },
+                });
+              };
+              KARMA
+                npx ng test --watch=false --code-coverage --browsers=ChromeHeadless --karma-config=karma.g1.conf.js
+              elif grep -q '"vitest"' package.json; then
+                npm run test -- --coverage --coverage.reporter=text-summary --coverage.reporter=cobertura \
+                  --reporter=default --reporter=junit --outputFile.junit="$(Agent.TempDirectory)/g1-results/vitest.xml"
+              else
+                npm install --no-save --no-audit --no-fund jest-junit@16 >/dev/null   # this run only, not the project's
+                JEST_JUNIT_OUTPUT_DIR="$(Agent.TempDirectory)/g1-results" JEST_JUNIT_OUTPUT_NAME=jest.xml \
+                  npm run test -- --coverage --coverageReporters=text-summary --coverageReporters=cobertura \
+                  --reporters=default --reporters=jest-junit
+              fi
+            displayName: Run JS/TS unit tests
+            workingDirectory: ${{ parameters.nodeWorkingDirectory }}
+          - bash: |
+              mkdir -p "$(Agent.TempDirectory)/g1-results"
+              ls -1 "$(Agent.TempDirectory)/g1-results" || true
+            displayName: Collect the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - publish: $(Agent.TempDirectory)/g1-results
+            artifact: g1-results-js
+            displayName: Publish the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - script: |
+              # Jest / Vitest write coverage/cobertura-coverage.xml; Angular's builders write it one level
+              # down (coverage/<project>/…), so find it rather than assume the path.
+              COV_DIR="$(System.DefaultWorkingDirectory)/${{ parameters.nodeWorkingDirectory }}/coverage"
+              COV="$(find "$COV_DIR" -name cobertura-coverage.xml -print -quit 2>/dev/null || true)"
+              if [ "${{ parameters.coverageScope }}" = "all" ]; then
+                echo "JS coverage scope: whole repo — enforce via Jest --coverageThreshold in package.json."
+              else
+                # Env var, not the ADO macro (see the Python job) — the macro runs as a command on non-PR builds.
+                TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+                # F24 — see the Python job: HEAD~1 on non-PR builds (origin/HEAD is often unset on
+                # ADO's detached checkout); skip when there is no parent commit to diff against.
+                if [ -n "$TB" ]; then
+                  BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+                elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                  BASE="HEAD~1"
+                else
+                  echo "No PR target and no parent commit — no changed-line delta to gate; skipping."; exit 0
+                fi
+                if [ -z "$COV" ]; then
+                  echo "##[error]No cobertura-coverage.xml under ${COV_DIR}, so coverage cannot be gated. With Karma, add { type: 'cobertura' } to coverageReporter.reporters in karma.conf.js."
+                  exit 2
+                fi
+                # Base already fetched after checkout (T-1.5); credential dropped, so no fetch here.
+                echo "JS coverage scope: changed lines vs ${BASE} (>= ${{ parameters.coverageThreshold }}%)."
+                pipx run diff-cover "$COV" --compare-branch="${BASE}" --fail-under=${{ parameters.coverageThreshold }}  # E4: isolated
+              fi
+            displayName: Enforce JS coverage gate (changed lines by default)
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/${{ parameters.nodeWorkingDirectory }}/coverage/**/cobertura-coverage.xml'
+
+      # ------------------------------------------------------------------
+      # Java — JUnit through the project's own build (Maven or Gradle), JaCoCo coverage.
+      # ------------------------------------------------------------------
+      # The build tool runs the tests, so JUnit 4/5, TestNG and Spock run as the project already runs
+      # them. JaCoCo (pinned, jacocoVersion) feeds the SAME changed-lines gate as Python and JS:
+      # diff-cover reads JaCoCo XML, mapped to repo paths through the source roots (src/main/java|kotlin).
+      - job: unit_tests_java
+        displayName: Unit + integration (JUnit — Maven / Gradle, JaCoCo)
+        dependsOn: detect_stack
+        condition: eq(dependencies.detect_stack.outputs['detect.HasJava'], 'true')
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # diff-cover needs history to compare against the base branch
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch the base branch while authenticated, then drop the token BEFORE the build
+              # runs: Maven plugins and Gradle build scripts are PR-authored code.
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]T-1.5: an auth header is still present in .git/config after the drop."
+                exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - task: JavaToolInstaller@0
+            inputs:
+              versionSpec: '${{ parameters.javaVersion }}'
+              jdkArchitectureOption: x64
+              jdkSourceOption: PreInstalled
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }   # diff-cover is a pip tool (run isolated below)
+          - bash: |
+              set -euo pipefail
+              JACOCO="${{ parameters.jacocoVersion }}"
+              if [ -f pom.xml ]; then
+                MVN=mvn; [ -x ./mvnw ] && MVN=./mvnw
+                # prepare-agent + report by coordinates: the project's pom.xml needs no change.
+                "$MVN" -B -ntp "org.jacoco:jacoco-maven-plugin:${JACOCO}:prepare-agent" test \
+                  "org.jacoco:jacoco-maven-plugin:${JACOCO}:report"
+              else
+                GRADLE=gradle; [ -x ./gradlew ] && GRADLE=./gradlew
+                # An init script applies JaCoCo to every Java/Kotlin project and asks for the XML report.
+                INIT="${AGENT_TEMPDIRECTORY:-/tmp}/sdlc-jacoco.gradle"
+                printf '%s\n' \
+                  "allprojects {" \
+                  "  pluginManager.withPlugin('java') {" \
+                  "    apply plugin: 'jacoco'" \
+                  "    jacoco { toolVersion = '${JACOCO}' }" \
+                  "    tasks.named('jacocoTestReport') { dependsOn tasks.named('test'); reports { xml.required = true } }" \
+                  "  }" \
+                  "}" > "$INIT"
+                "$GRADLE" --no-daemon --init-script "$INIT" test jacocoTestReport
+              fi
+            displayName: Run JUnit tests (JaCoCo coverage)
+            workingDirectory: ${{ parameters.javaWorkingDirectory }}
+          - bash: |
+              mkdir -p "$(Agent.TempDirectory)/g1-results"
+              cd "$(System.DefaultWorkingDirectory)/${{ parameters.javaWorkingDirectory }}"
+              find . \( -path '*/surefire-reports/TEST-*.xml' -o -path '*/test-results/*/TEST-*.xml' \) \
+                -exec cp {} "$(Agent.TempDirectory)/g1-results/" \;
+              ls -1 "$(Agent.TempDirectory)/g1-results" || true
+            displayName: Collect the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - publish: $(Agent.TempDirectory)/g1-results
+            artifact: g1-results-java
+            displayName: Publish the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - bash: |
+              set -euo pipefail
+              # Every module's report (Maven: target/site/jacoco, Gradle: build/reports/jacoco/test).
+              mapfile -t REPORTS < <(find . -path ./.git -prune -o -path ./framework -prune -o -path ./.claude -prune -o \
+                \( -path '*/target/site/jacoco/jacoco.xml' -o -path '*/build/reports/jacoco/test/jacocoTestReport.xml' \) -print)
+              if [ ${#REPORTS[@]} -eq 0 ]; then
+                echo "##[error]No JaCoCo report was written, so coverage cannot be gated. Check the test run above."
+                exit 2
+              fi
+              if [ "${{ parameters.coverageScope }}" = "all" ]; then
+                echo "Java coverage scope: whole repository (>= ${{ parameters.coverageThreshold }}%)."
+                python framework/pipelines/scripts/coverage-floor.py \
+                  --fail-under ${{ parameters.coverageThreshold }} "${REPORTS[@]}"
+                exit 0
+              fi
+              # Env var, not the ADO macro (see the Python job) — the macro runs as a command on non-PR builds.
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              if [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                BASE="HEAD~1"                    # F24 — non-PR builds: the last commit
+              else
+                echo "No PR target and no parent commit — no changed-line delta to gate; skipping."; exit 0
+              fi
+              # JaCoCo records package paths, not repo paths: diff-cover maps them through the source roots.
+              mapfile -t ROOTS < <(find . -path ./.git -prune -o -path ./framework -prune -o -path ./.claude -prune -o \
+                -type d \( -path '*/src/main/java' -o -path '*/src/main/kotlin' \) -print | sed 's|^\./||')
+              [ ${#ROOTS[@]} -gt 0 ] || ROOTS=(src/main/java)
+              echo "Java coverage scope: changed lines vs ${BASE} (>= ${{ parameters.coverageThreshold }}%)."
+              pipx run diff-cover "${REPORTS[@]}" --compare-branch="${BASE}" \
+                --fail-under=${{ parameters.coverageThreshold }} --src-roots "${ROOTS[@]}"   # E4: isolated
+            displayName: Enforce Java coverage gate (changed lines by default)
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/**/jacoco*.xml'
+
+      # ------------------------------------------------------------------
+      # .NET — `dotnet test` (xUnit / NUnit / MSTest), coverlet coverage.
+      # ------------------------------------------------------------------
+      # Runs the single solution/project at dotnetWorkingDirectory; when there is none (or several),
+      # every test project under it (a .csproj/.fsproj referencing Microsoft.NET.Test.Sdk). coverlet's
+      # Cobertura output feeds the same changed-lines gate (diff-cover).
+      - job: unit_tests_dotnet
+        displayName: Unit + integration (dotnet test — xUnit / NUnit / MSTest, coverlet)
+        dependsOn: detect_stack
+        condition: eq(dependencies.detect_stack.outputs['detect.HasDotnet'], 'true')
+        pool:
+          vmImage: ubuntu-latest
+        variables:
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'   # the SDK reports usage by default; the BoM promises none
+          DOTNET_NOLOGO: '1'
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # diff-cover needs history to compare against the base branch
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch + drop BEFORE `dotnet restore`/`dotnet test` run MSBuild targets (PR-authored code).
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]T-1.5: an auth header is still present in .git/config after the drop."
+                exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              version: '${{ parameters.dotnetVersion }}'
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }   # diff-cover is a pip tool (run isolated below)
+          - bash: |
+              set -euo pipefail
+              RESULTS="${BUILD_SOURCESDIRECTORY}/TestResults/g1-dotnet"
+              rm -rf "$RESULTS"
+              mapfile -t TOP < <(find . -maxdepth 1 \( -name '*.sln' -o -name '*.slnx' -o -name '*.csproj' -o -name '*.fsproj' \))
+              if [ ${#TOP[@]} -eq 1 ]; then
+                TARGETS=("${TOP[0]}")
+              else
+                mapfile -t TARGETS < <(grep -rl --include='*.csproj' --include='*.fsproj' \
+                  --exclude-dir=.git --exclude-dir=framework --exclude-dir=.claude --exclude-dir=bin --exclude-dir=obj \
+                  'Microsoft.NET.Test.Sdk' . | sort || true)
+              fi
+              if [ ${#TARGETS[@]} -eq 0 ]; then
+                echo "##[error]No solution, and no test project (a .csproj referencing Microsoft.NET.Test.Sdk), under '${{ parameters.dotnetWorkingDirectory }}'. Set dotnetWorkingDirectory, or HasDotnet=false if this repo has no .NET tests."
+                exit 1
+              fi
+              # No --no-build / no stop-at-first: every target runs, the step fails if any failed.
+              RC=0
+              for t in "${TARGETS[@]}"; do
+                echo "##[section]dotnet test ${t}"
+                dotnet test "$t" --collect:"XPlat Code Coverage" --results-directory "$RESULTS" \
+                  --logger "trx;LogFilePrefix=g1" || RC=$?
+              done
+              exit $RC
+            displayName: Run .NET tests (coverlet coverage)
+            workingDirectory: ${{ parameters.dotnetWorkingDirectory }}
+          - bash: |
+              mkdir -p "$(Agent.TempDirectory)/g1-results"
+              find "$(Build.SourcesDirectory)/TestResults/g1-dotnet" -name '*.trx' -exec cp {} "$(Agent.TempDirectory)/g1-results/" \; 2>/dev/null || true
+              ls -1 "$(Agent.TempDirectory)/g1-results" || true
+            displayName: Collect the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - publish: $(Agent.TempDirectory)/g1-results
+            artifact: g1-results-dotnet
+            displayName: Publish the test results (AC evidence, F-G11)
+            condition: succeededOrFailed()
+          - bash: |
+              set -euo pipefail
+              mapfile -t REPORTS < <(find TestResults/g1-dotnet -name 'coverage.cobertura.xml' 2>/dev/null || true)
+              if [ ${#REPORTS[@]} -eq 0 ]; then
+                echo "##[error]No coverlet report was written, so coverage cannot be gated. Each test project needs the coverlet.collector package (dotnet add <test-project> package coverlet.collector)."
+                exit 2
+              fi
+              if [ "${{ parameters.coverageScope }}" = "all" ]; then
+                echo ".NET coverage scope: whole repository (>= ${{ parameters.coverageThreshold }}%)."
+                python framework/pipelines/scripts/coverage-floor.py \
+                  --fail-under ${{ parameters.coverageThreshold }} "${REPORTS[@]}"
+                exit 0
+              fi
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              if [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                BASE="HEAD~1"                    # F24 — non-PR builds: the last commit
+              else
+                echo "No PR target and no parent commit — no changed-line delta to gate; skipping."; exit 0
+              fi
+              echo ".NET coverage scope: changed lines vs ${BASE} (>= ${{ parameters.coverageThreshold }}%)."
+              pipx run diff-cover "${REPORTS[@]}" --compare-branch="${BASE}" \
+                --fail-under=${{ parameters.coverageThreshold }}   # E4: isolated
+            displayName: Enforce .NET coverage gate (changed lines by default)
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/TestResults/g1-dotnet/**/coverage.cobertura.xml'
+
+      # ------------------------------------------------------------------
+      # AC coverage — deterministic spec↔test mapping gate (runs once, stack-agnostic).
+      # ------------------------------------------------------------------
+      # Parses the active Story/Task spec and FAILS if any acceptance criterion (AC-n) or edge case
+      # (EC-n) has no row in the spec's `test_preview` table. This makes real the claim in the
+      # sdlc-write-tests skill ("Coverage Gate") that G1 "fails if any AC is unmapped".
+      # It checks PRESENCE/MAPPING only (deterministic, no AI); whether each mapped test actually
+      # exercises happy AND negative paths is the AI judge/actor "Coverage Gate" in the sdlc-write-tests skill.
+      # The spec id is resolved from the branch name / recent commit subjects (US-#### / TS-####).
+      - job: ac_coverage
+        displayName: AC coverage (every AC/edge case mapped to a test that ran and passed)
+        # F-G11 — after the tests: an AC mapped to a test passes only when that test ran and passed.
+        dependsOn: [unit_tests_python, unit_tests_js, unit_tests_java, unit_tests_dotnet]
+        condition: always()
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }
+          - checkout: self
+            fetchDepth: 0                      # so the spec id resolves from branch name / commit subjects
+          - task: DownloadPipelineArtifact@2
+            displayName: The test results of this run (F-G11)
+            condition: always()
+            continueOnError: true         # no stack ran: the check below says so
+            inputs:
+              buildType: current
+              itemPattern: 'g1-results-*/**'
+              targetPath: $(Pipeline.Workspace)/g1-evidence
+          - script: python framework/pipelines/scripts/ac-coverage-check.py --junit-dir "$(Pipeline.Workspace)/g1-evidence"
+            displayName: Enforce AC + edge-case coverage — mapped, run and passed
+          - script: |
+              set -euo pipefail
+              # F-G12 — the floor only goes up: below the framework's 80 % needs the §12.11 waiver COVERAGE-FLOOR.
+              python framework/pipelines/scripts/waiver-check.py \
+                --registry "${{ parameters.waiverRegistry }}" --export waivers-active.json
+              python framework/pipelines/scripts/coverage-floor.py --policy \
+                --threshold "${{ parameters.coverageThreshold }}" --waivers waivers-active.json
+            displayName: The coverage floor is not lowered without a waiver
+
+      # ------------------------------------------------------------------
+      # API contract testing — OPTIONAL (off by default).
+      # ------------------------------------------------------------------
+      # The pack standardises on AI-generated Pytest contract tests as the
+      # default API-contract layer. They live alongside other tests/contract/
+      # files and assert each operation's response shape against the
+      # docs/api/openapi.yaml spec on a per-endpoint basis.
+      #
+      # Schemathesis (or Dredd) adds property-based generation on top of
+      # that. Enable per project — see agent.md §12.5 — when:
+      #   - You have a large external API surface
+      #   - High API churn merits property-based regression coverage
+      #   - Regulated workload requires a deterministic contract gate
+      #
+      # To enable: set the pipeline variable `EnableSchemathesis=true` and
+      # uncomment the job below.
+      # ------------------------------------------------------------------
+      # - job: contract_tests
+      #   displayName: API contract (Schemathesis) [OPTIONAL]
+      #   condition: and(eq(variables['HasOpenAPI'], 'true'), eq(variables['EnableSchemathesis'], 'true'))
+      #   pool:
+      #     vmImage: ubuntu-latest
+      #   steps:
+      #     - task: UsePythonVersion@0
+      #       inputs: { versionSpec: '${{ parameters.pythonVersion }}' }
+      #     - script: |
+      #         pip install schemathesis
+      #       displayName: Install Schemathesis
+      #     - script: |
+      #         schemathesis run \
+      #           --max-examples=50 \
+      #           --checks all \
+      #           docs/api/openapi.yaml \
+      #           --base-url $TEST_API_URL
+      #       displayName: Run contract tests
+      #       env:
+      #         TEST_API_URL: $(testApiUrl)
+
+      # ------------------------------------------------------------------
+      # E2E (Playwright) and load/perf (JMeter) are NOT in G1.
+      # They require a deployed environment (staging) and run in G3
+      # after the app is deployed. See azure-pipelines.g3.yml.
+      # ------------------------------------------------------------------
+
+      - job: flake_check
+        displayName: Flake detection
+        dependsOn: [unit_tests_python, unit_tests_js, unit_tests_java, unit_tests_dotnet]
+        condition: always()
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: DownloadPipelineArtifact@2
+            displayName: The test results of this run (F-G11)
+            condition: always()
+            continueOnError: true         # no stack ran: the check below says so
+            inputs:
+              buildType: current
+              itemPattern: 'g1-results-*/**'
+              targetPath: $(Pipeline.Workspace)/g1-evidence
+          - script: |
+              # Block merge if a test has been quarantined for > 24h (agent.md §6): the ledger and, F-G13,
+              # the `quarantined:<date>` tags in this run's JUnit reports.
+              python framework/pipelines/scripts/flake-check.py --max-age-hours 24 \
+                --junit "$(Pipeline.Workspace)/g1-evidence/**/*.xml"
+            displayName: Audit flake quarantine
+
+      # ------------------------------------------------------------------
+      # C6 — secret detection, in G1 so it runs ON THE PULL REQUEST.
+      # ------------------------------------------------------------------
+      # Was a G3-Static job, which is guarded off PR builds — so on the free path nothing scanned for
+      # credentials before G2 transmitted the diff, and in the shipped configuration nothing scanned at
+      # all. Here it runs on every PR. gitleaks is the free default; ADO Advanced Security is the
+      # licensed option. A detected secret always blocks (never baselined away).
+      - job: secret_scanning
+        displayName: Secret detection (§8 — capability mandatory, tool is a choice)
+        pool:
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # history scan + PR changed-file diff need history
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch the base branch while authenticated, then drop the token before the
+              # scanner (a container) runs.
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]auth header still present after drop"; exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          # Path A — ADO Advanced Security Secret Protection (licensed).
+          - ${{ if eq(parameters.secretScanner, 'advanced-security') }}:
+            - script: |
+                python framework/pipelines/scripts/ado-advanced-security-check.py \
+                  --feature SecretScanning \
+                  --mode "${{ parameters.secretScanMode }}" \
+                  --require-enabled \
+                  --fail-on-open-alerts
+              displayName: Confirm ADO Advanced Security Secret Scanning
+              env:
+                ADO_PAT: $(adoPat)        # PAT scope: Advanced Security: Read
+          # Path B — gitleaks (free default, no licence).
+          - ${{ if eq(parameters.secretScanner, 'gitleaks') }}:
+            - script: |
+                set -euo pipefail
+                # Active §12.11 waivers + the PR's changed files, so a false positive can be waived and
+                # the touched-file always-block rule can fire. (Both were missing when this ran unguarded
+                # against nonexistent files in G3 — waivers silently never applied.)
+                python framework/pipelines/scripts/waiver-check.py \
+                  --registry "${{ parameters.waiverRegistry }}" --export waivers-active.json   # F-G03: a failure stops the job — an incomplete, expired or over-renewed waiver
+                : > changed-files.txt
+                TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+                # F24 — on a non-PR build use HEAD~1 (origin/HEAD is often unset on ADO's detached
+                # checkout). A leaked secret always blocks regardless, but this keeps the touched-file
+                # rule firing on push/merge builds too.
+                if [ -n "$TB" ]; then
+                  git diff --name-only "origin/$(echo "$TB" | sed 's|refs/heads/||')...HEAD" > changed-files.txt
+                elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                  git diff --name-only "HEAD~1...HEAD" > changed-files.txt
+                fi
+                # T-1.8 — a digest wins over the mutable tag when set.
+                GITLEAKS_REF="zricethezav/gitleaks:${{ parameters.gitleaksVersion }}"
+                if [ -n "${{ parameters.gitleaksDigest }}" ]; then
+                  GITLEAKS_REF="zricethezav/gitleaks@${{ parameters.gitleaksDigest }}"
+                  # F33 — the digest now ships pinned, and it wins over the tag: a project that bumps
+                  # gitleaksVersion alone would silently keep running the pinned image. Say so instead.
+                  RAN="$(docker run --rm "$GITLEAKS_REF" version | tr -d 'v\r\n ')"
+                  WANT="${{ parameters.gitleaksVersion }}"; WANT="${WANT#v}"
+                  if [ "$RAN" != "$WANT" ]; then
+                    echo "##[error]F33: gitleaksDigest pins gitleaks ${RAN}, but gitleaksVersion is ${WANT}. Set gitleaksDigest to the digest of ${WANT} (see framework/pipelines/scanner-pins.json), or to '' to run the tag."
+                    exit 2
+                  fi
+                fi
+                # secretHistoryScan=false -> scan the working tree (--no-git), the per-PR default.
+                # secretHistoryScan=true  -> scan full git history (run once at onboarding).
+                NOGIT="--no-git"
+                if [ "${{ parameters.secretHistoryScan }}" = "True" ] || [ "${{ parameters.secretHistoryScan }}" = "true" ]; then
+                  NOGIT=""
+                fi
+                # F7 — extend the built-in ruleset with Azure/.NET key shapes. The file is mounted under
+                # /repo with the source; pass it only if it exists so a project that removed it still runs.
+                CONF=""
+                if [ -n "${{ parameters.gitleaksConfig }}" ] && [ -f "${{ parameters.gitleaksConfig }}" ]; then
+                  CONF="--config=/repo/${{ parameters.gitleaksConfig }}"
+                fi
+                docker run -v "$(pwd):/repo" "$GITLEAKS_REF" detect \
+                  --source=/repo --report-format json --report-path /repo/gitleaks.json $NOGIT $CONF \
+                  || true   # gitleaks exits non-zero on findings; gitleaks-gate.py decides pass/fail
+                python framework/pipelines/scripts/gitleaks-gate.py \
+                  --report gitleaks.json \
+                  --baseline "${{ parameters.securityBaselineFile }}" \
+                  --waivers waivers-active.json \
+                  --changed-files changed-files.txt \
+                  --mode "${{ parameters.secretScanMode }}"
+              displayName: gitleaks secret scan (free default)
+          # gitleaks.json holds the matched SECRET VALUES and is NEVER published; only the gate findings
+          # (rule id, file, severity) are — that is what a reviewer needs.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/secret-scan"
+              for f in gitleaks-gate-findings.json; do
+                [ -f "$f" ] && cp "$f" "$(Build.ArtifactStagingDirectory)/secret-scan/" || true
+              done
+            displayName: Stage secret-scan reports
+            condition: always()
+          - publish: "$(Build.ArtifactStagingDirectory)/secret-scan"
+            artifact: 'secret-scan'
+            condition: always()
+
+      # ------------------------------------------------------------------
+      # T-0 — a gate that ran no tests must not be green.
+      # ------------------------------------------------------------------
+      # This job RUNS only when every unit-test job was skipped (stack detected as none of Python,
+      # Node, Java or .NET), and when it runs it fails. If any test suite ran, this job is skipped and
+      # G1 passes normally. The pack's own rule: never let "could not run" become a green gate.
+      - job: assert_tests_ran
+        displayName: Assert at least one test suite ran (T-0)
+        dependsOn: [unit_tests_python, unit_tests_js, unit_tests_java, unit_tests_dotnet]
+        condition: and(eq(dependencies.unit_tests_python.result, 'Skipped'), eq(dependencies.unit_tests_js.result, 'Skipped'), eq(dependencies.unit_tests_java.result, 'Skipped'), eq(dependencies.unit_tests_dotnet.result, 'Skipped'))
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - bash: |
+              echo "##[error]T-0: no test suite ran — HasPython, HasNode, HasJava and HasDotnet all resolved false."
+              echo "A G1 that executed no tests must not pass. Set HasPython / HasNode / HasJava / HasDotnet"
+              echo "explicitly if detection is wrong, or add tests for the detected stack."
+              exit 1
+            displayName: Fail — no test suite ran
+
+# Gate semantics:
+#   - All jobs must pass for G1 to succeed.
+#   - Coverage threshold enforced on CHANGED LINES by default (diff-cover vs the PR target branch,
+#     reading coverage.py, Jest/Vitest, JaCoCo and coverlet output alike); set coverageScope=all to
+#     gate the whole repo (coverage.py; coverage-floor.py for JaCoCo/coverlet). Jest mirrors this via
+#     --coverageThreshold in package.json. This matches §6/§12.10 (brownfield gates changed lines) — the old whole-repo
+#     --cov=. gate contradicted that and failed brownfield repos on day one.
+#   - Tests run WITHOUT --maxfail: G1 reports every failure in one pass (better for triage).
+#   - The count of CI-deferred (excluded) inherited tests is published, never silently dropped.
+#   - A failing job blocks PR creation. (PRs against this branch require G1 green.)
+#   - E2E (Playwright) and load/perf (JMeter) run in G3 after staging deploy — not here.

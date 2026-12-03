@@ -1,0 +1,364 @@
+{
+ "skills": {
+  "sdlc-architecture-patterns": {
+   "files": {
+    "SKILL.md": "83e42f49adceb97c",
+    "references/cost-18-about-this-guide.md": "0458380b1b83e7ea",
+    "references/cost-19-caching-strategy.md": "35df861d65ccd5ff",
+    "references/cost-20-connection-pool-management.md": "e106f912e2a22743",
+    "references/cost-21-rate-limiting.md": "87cfcc9401758b8f",
+    "references/operational-22-about-this-guide.md": "12f6ec828d68ab44",
+    "references/operational-23-shared-error-model.md": "dfc4accaab1b0bc0",
+    "references/operational-24-api-versioning.md": "de9588f83fe135e2",
+    "references/operational-25-database-migration-strategy.md": "d05dbe820fa05d81",
+    "references/operational-26-api-gateway.md": "e35e79b88d9c6dfa",
+    "references/operational-27-event-driven-architecture.md": "12e4432d7f6cada5",
+    "references/operational-28-webhook-pattern.md": "47b79853f8096075",
+    "references/performance-29-about-this-guide.md": "642ba1260dd847b4",
+    "references/performance-30-cursor-based-pagination.md": "e48f14c3d516ef94",
+    "references/performance-31-bulk-operations.md": "1cacb68b47f4fa0c",
+    "references/performance-32-async-messaging.md": "dbe62f0ee8076f20",
+    "references/performance-33-backend-for-frontend-bff.md": "b6f481cbbcc188ba",
+    "references/reliability-01-about-this-guide.md": "3b261e94f1d93b3e",
+    "references/reliability-02-circuit-breaker.md": "19845fcc6406282f",
+    "references/reliability-03-retry-with-exponential.md": "b16667c9c2eff40c",
+    "references/reliability-04-bulkhead.md": "74cca39709eacf56",
+    "references/reliability-05-timeout.md": "0600919c80def533",
+    "references/reliability-06-fallback-graceful.md": "e47d417fe782734d",
+    "references/reliability-07-health-check-pattern.md": "831bbc0fbacafab1",
+    "references/reliability-08-idempotency-keys.md": "88aca49ec62c1b89",
+    "references/security-09-about-this-guide.md": "c06a1273eae985ef",
+    "references/security-10-authentication-placement.md": "2935218054c4bcbe",
+    "references/security-11-token-lifecycle-management.md": "11bd059355f99ef7",
+    "references/security-12-zero-trust-service.md": "13f12f1d251f9231",
+    "references/security-13-data-classification.md": "9937d59897e90ad2",
+    "references/security-14-secrets-management.md": "342ebd4518c3acd6",
+    "references/security-15-audit-trail.md": "5e0a667dd52e4de5",
+    "references/security-16-credential-password-storage.md": "dd405b219d4ce56c",
+    "references/security-17-cryptography-key-management.md": "f46bdf4b538228a3"
+   },
+   "type": "knowledge"
+  },
+  "sdlc-assemble-blueprint": {
+   "files": {
+    "SKILL.md": "647254afee82316d"
+   },
+   "type": "task"
+  },
+  "sdlc-assess-brownfield": {
+   "files": {
+    "SKILL.md": "625b49dce898f403",
+    "assets/codebase-map.md": "ab05e9baa48fb9c4",
+    "assets/gap-report.md": "ee69c8eb45e0cdff",
+    "assets/migration-plan.md": "704adb50ac4e6e3c",
+    "references/assessment-checklist.md": "7a1c3a3c48a308da",
+    "references/per-buddy-audits.md": "43ce4218984b0d6c",
+    "references/scan-depth.md": "0ebf8d0239deb0e9"
+   },
+   "type": "task"
+  },
+  "sdlc-capture-baseline": {
+   "files": {
+    "SKILL.md": "d55779e675e7114e",
+    "assets/baseline-report.md": "d3105ba4e9321425"
+   },
+   "type": "task"
+  },
+  "sdlc-check-platform-prerequisites": {
+   "files": {
+    "SKILL.md": "a54c5318bb411da2",
+    "references/aws.md": "599f3fe7c27bfdbf",
+    "references/azure.md": "5fddb9e6c883799a",
+    "references/g3-deploy.md": "1402408f173ab34c",
+    "references/gcp.md": "9d45ff0d39e60a38",
+    "references/iac-prerequisites.md": "3a27d4dc00061831"
+   },
+   "type": "task"
+  },
+  "sdlc-describe-pr": {
+   "files": {
+    "SKILL.md": "0ce1a043d807bc6c",
+    "assets/pr-description.md": "831c492819a576ad",
+    "references/example-pr.md": "60e4253f368208ea"
+   },
+   "type": "task"
+  },
+  "sdlc-design-ux": {
+   "files": {
+    "SKILL.md": "b56de9c8f7bf9a54",
+    "references/ux-handoff.md": "c40613edb5cae81c"
+   },
+   "type": "task"
+  },
+  "sdlc-devops-guide": {
+   "files": {
+    "SKILL.md": "2a5e4fa4493c07b3",
+    "references/01-cloud-agnostic-principles.md": "759e3565c854f976",
+    "references/02-azure-overview.md": "38f1d8de4051f5a6",
+    "references/03-2-1-bicep-standards.md": "55a914c74c7f27f5",
+    "references/04-2-2-bicep-validation-gate.md": "9392a1a74e7ef96b",
+    "references/05-2-3-container-apps-aks.md": "85fb4ef213f2a403",
+    "references/06-2-4-where-the-ladder-runs.md": "3ab0464a91b9bf11",
+    "references/07-2-5-project-vs-framework.md": "ef602adc361f6df2",
+    "references/08-aws-future.md": "4478a9c0e7f2dfa7",
+    "references/09-gcp-future.md": "736a2e35734dd59e",
+    "references/10-docker-container-standards.md": "e3115771d2e2126f",
+    "references/11-project-extensions.md": "c21bbfd6110da5f8",
+    "references/12-quick-reference-bicep.md": "c440c3054a7890c5"
+   },
+   "type": "knowledge"
+  },
+  "sdlc-draft-spec": {
+   "files": {
+    "SKILL.md": "0d61e45d61588919",
+    "references/phase-01-handoff.md": "e5594f8ff1269934"
+   },
+   "type": "task"
+  },
+  "sdlc-draw-architecture-diagrams": {
+   "files": {
+    "SKILL.md": "5c9b0b22869a6881",
+    "assets/agent-orchestration.md": "1f1ec21cba1c0bfd",
+    "assets/api-flow-sequence.md": "f807571e7e5e0081",
+    "assets/architecture-document.md": "60f8d64a618c1468",
+    "assets/component-interaction-c4.md": "cfc0d1855f1aa49b",
+    "assets/data-model-er.md": "e168936ce1a268c1",
+    "assets/deployment-topology.md": "2653a546da36dbf3",
+    "assets/reference-architecture.md": "e3eb43a52ac41bd5"
+   },
+   "type": "task"
+  },
+  "sdlc-generate-report": {
+   "files": {
+    "SKILL.md": "371b8059552d8354",
+    "references/lex-health-reads.md": "e1a4860ec46b02fc"
+   },
+   "type": "task"
+  },
+  "sdlc-hand-off": {
+   "files": {
+    "SKILL.md": "bc5525ecdb160ac2"
+   },
+   "type": "task"
+  },
+  "sdlc-implement-story": {
+   "files": {
+    "SKILL.md": "01022c189ccd3934",
+    "references/agentic-architecture-preflight.md": "133ca2f5cc8c20d8",
+    "references/brownfield-codebase-trace.md": "07567c13b925787b",
+    "references/change-scope-handoff.md": "c270287f32aaae0b",
+    "references/phase-03-handoff.md": "e9a552d10500ff99",
+    "references/refactoring-workflow.md": "7376a52f92631887",
+    "references/self-review.md": "6c7430b53b756833"
+   },
+   "type": "task"
+  },
+  "sdlc-manage-memory": {
+   "files": {
+    "SKILL.md": "41549f35886b4bcd"
+   },
+   "type": "task"
+  },
+  "sdlc-open-parallel-stream": {
+   "files": {
+    "SKILL.md": "84e12ea057d26955"
+   },
+   "type": "task"
+  },
+  "sdlc-plan-architecture-deliverables": {
+   "files": {
+    "SKILL.md": "6ef2586c64f0ffe4"
+   },
+   "type": "task"
+  },
+  "sdlc-prepare-deliverable": {
+   "files": {
+    "SKILL.md": "b95f290331b91ad3"
+   },
+   "type": "task"
+  },
+  "sdlc-report-process-improvement": {
+   "files": {
+    "SKILL.md": "043926ef53161ff6",
+    "assets/guardrail-effectiveness-report.md": "73408aea0032f93a",
+    "assets/process-improvement-report.md": "978c203026827dcd"
+   },
+   "type": "task"
+  },
+  "sdlc-review-code": {
+   "files": {
+    "SKILL.md": "1ac9861da2c3ad68",
+    "references/why-four-reviewers.md": "d096cbd28946e990"
+   },
+   "type": "task"
+  },
+  "sdlc-review-security": {
+   "files": {
+    "SKILL.md": "9966887f33529b45",
+    "references/owasp-categories.md": "b21f3ed93dc40d16"
+   },
+   "type": "task"
+  },
+  "sdlc-run-adversary-review": {
+   "files": {
+    "SKILL.md": "b82c031ebdc2693a"
+   },
+   "type": "task"
+  },
+  "sdlc-run-sprint-ops": {
+   "files": {
+    "SKILL.md": "b998de2ab23dcad8",
+    "assets/mid-sprint-checkpoint.md": "503e6137350c43ab",
+    "assets/release-quality-report.md": "587739c25abddee9",
+    "assets/retro-data-pack.md": "d423846ff9e4ece6",
+    "assets/sprint-start-summary.md": "10bab6528c44996e",
+    "assets/standup-summary.md": "569b30498e6a0cc9",
+    "references/sam-wording.md": "438ad917c41358a3"
+   },
+   "type": "task"
+  },
+  "sdlc-stack-agentic-ai": {
+   "files": {
+    "SKILL.md": "334da1104ecedbe5",
+    "references/01-purpose-and-target-audience.md": "234a72a53d3e4d7e",
+    "references/02-reference-architecture.md": "9474bb66a6948c46",
+    "references/03-solution-tech-stack.md": "30ece7eae79feb20",
+    "references/04-agent-definition.md": "156bc401a1c5c170",
+    "references/05-agent-development-framework.md": "86174ed05d932746",
+    "references/06-building-blocks-of-langgraph.md": "927dc2c8d1a778f6",
+    "references/07-types-of-agents.md": "f340c261f3a72ab5",
+    "references/08-agent-architectures.md": "c09da15cb6af999e",
+    "references/09-do-s-and-don-ts.md": "43d29ae6c84cee41",
+    "references/10-agent-attributes.md": "4ff2fcdd393f77b8",
+    "references/11-mandatory-graph-compilation.md": "2db17a459c6e5e1d",
+    "references/12-agent-memory-management.md": "c28761089513b4e7",
+    "references/13-frontend-and-agent.md": "7fb6965c401b0d37",
+    "references/14-model-context-protocol-mcp.md": "b286b4ea7fb02b77",
+    "references/15-agent-to-agent-communication.md": "b719c44494d7f162",
+    "references/16-agent-monitoring-logging-and.md": "1813481c448a8e48",
+    "references/17-error-and-exception-handling.md": "e6242fdc9eae0dd7",
+    "references/18-agent-deployment.md": "fb1b42a4f5848d66",
+    "references/19-agent-inventory-and.md": "1932a87d6737f883",
+    "references/20-a-critical-distinction-for.md": "93788b56280d5b80",
+    "references/21-proposed-solution-a-layered.md": "e97155ce1cdec465",
+    "references/22-understanding-the-layers.md": "9dd9a7e938f6d81d",
+    "references/23-the-reusability-spectrum.md": "2c9e7ad79ddbbcc3",
+    "references/24-when-to-create-what.md": "9f6e5dd0f4d43552",
+    "references/25-recommended-approach-the.md": "036e5ebc7751697d",
+    "references/26-the-factory-pattern-bringing.md": "ad5820644a45174b",
+    "references/27-versioning-strategy.md": "6a62d1bae8eec3ff",
+    "references/28-real-world-example.md": "7bc7c283392448c1",
+    "references/29-implementation-checklist.md": "43e7cdc0f308f32d",
+    "references/30-anti-patterns-to-avoid.md": "7099878e62181921",
+    "references/31-best-practices.md": "be1b49b0c69e7e1d",
+    "references/32-code-reuse-and-repository.md": "534c48e435ad1570",
+    "references/33-repository-organization.md": "653c69cd60d2c929",
+    "references/34-documentation-requirements.md": "28d02c0093ccbf60",
+    "references/35-code-access-how-teams.md": "799d3e77fbeb6e3c",
+    "references/36-how-to-reuse-and-extend-code.md": "d66d02a6b0364496",
+    "references/37-access-control-and.md": "829a09dfa3c8279c",
+    "references/38-package-distribution.md": "72575822db2183fc",
+    "references/39-dependency-management.md": "242fa9dc72e0877e",
+    "references/40-contribution-process.md": "b8ee6a6b688fad24",
+    "references/41-why-contribute.md": "8a00f5b0d1552836",
+    "references/42-how-teams-can-contribute.md": "1d8306a2b84f857e",
+    "references/43-providing-feedback-making.md": "e3cf481fe3cbadbe",
+    "references/44-communication-channels-and.md": "dc41d76f5d8d809e",
+    "references/45-recognition-and-incentives.md": "40dbff6c67c38f11",
+    "references/46-integration-with-the-sdlc.md": "80c8b827847cc858"
+   },
+   "type": "knowledge"
+  },
+  "sdlc-stack-java": {
+   "files": {
+    "SKILL.md": "6a00a26134c04fb8",
+    "references/01-canonical-folder-structure.md": "eba62e868058aa87",
+    "references/02-recipe-dependencies-spring.md": "c0772ec60ffaa402",
+    "references/03-recipe-new-endpoint.md": "64ab30c6a022b7dd",
+    "references/04-recipe-new-service-domain.md": "4cb0b878f8cbb761",
+    "references/05-recipe-new-data-model-entity.md": "27ac1a8126031bb1",
+    "references/06-recipe-error-handling.md": "08446befb416e133",
+    "references/07-recipe-logging.md": "9847157ebbaeecfa",
+    "references/08-recipe-configuration.md": "46787dd398251b24",
+    "references/09-recipe-security-resource.md": "aaca76862782573a",
+    "references/10-recipe-testing.md": "f3500c8625ec2096",
+    "references/11-security-sensitive-patterns.md": "c335d802a08983bd",
+    "references/12-secure-coding-approach.md": "8ea4068db300a73e",
+    "references/13-sql-injection.md": "d8dd24584260603e",
+    "references/14-os-command-injection.md": "b57d042fead5f696",
+    "references/15-broken-access-control-idor.md": "54c724e9ba24504a",
+    "references/16-secrets-handling.md": "a340efbcabb649b0",
+    "references/17-insecure-deserialization.md": "318c71b6367dd164",
+    "references/18-xml-external-entities-xxe.md": "42bc7832a6a94462",
+    "references/19-ssrf.md": "961b55f381b82205",
+    "references/20-input-validation-output.md": "05fb2af85b244cae",
+    "references/21-authentication-token.md": "e28fc2b0a485cea8",
+    "references/22-password-storage.md": "b3096e9293fb21d8",
+    "references/23-cryptography-secure.md": "7ae04c0e0273eb85",
+    "references/24-path-traversal-file-upload.md": "77aeb3739db944b7",
+    "references/25-mass-assignment-excessive.md": "2f4cab3f708492c4",
+    "references/26-rate-limiting-resource.md": "2ddd76a8ee6c024a",
+    "references/27-cors-csrf-security-headers.md": "ba0aa9c48c7da2d3",
+    "references/28-security-logging-error.md": "ec6348a36f5a1517",
+    "references/29-regular-expression-dos-redos.md": "27693318353ecbb0",
+    "references/30-supply-chain-dependencies.md": "5256b36a135a2f42",
+    "references/31-common-pitfalls.md": "0fc049873e00cf1b",
+    "references/32-integration-with-the-sdlc.md": "6d66fc5c67c42632"
+   },
+   "type": "knowledge"
+  },
+  "sdlc-start-session": {
+   "files": {
+    "SKILL.md": "f1d957f0dbf69748",
+    "references/first-session.md": "c93cd8c047580984",
+    "references/model-tier.md": "f1582d012e39a2c8"
+   },
+   "type": "task"
+  },
+  "sdlc-sync-artifacts": {
+   "files": {
+    "SKILL.md": "78003dcdd9c55e6e"
+   },
+   "type": "task"
+  },
+  "sdlc-track-kpis": {
+   "files": {
+    "SKILL.md": "1447c974c45cbe2b",
+    "assets/adoption-scorecard.md": "2f39ec17807507de",
+    "assets/per-member-adoption.md": "714121b86f28b6a7",
+    "assets/productivity-gain-report.md": "5c5966d857dbee45",
+    "assets/sprint-kpi-report.md": "8efe00de1901fadd",
+    "references/effort-tracking.md": "4a5b529baee8a8ce",
+    "references/kpi-catalogue.md": "0fa1a581c3181ada"
+   },
+   "type": "task"
+  },
+  "sdlc-write-adr": {
+   "files": {
+    "SKILL.md": "90f67e562a8d64ae",
+    "assets/adr-template.md": "c8f8a371a7182df2",
+    "references/example-adr.md": "0a0186331859a16b"
+   },
+   "type": "task"
+  },
+  "sdlc-write-release-note": {
+   "files": {
+    "SKILL.md": "7256f8ec18d16dbf",
+    "assets/release-note.md": "08ed277bf779d58e",
+    "references/example-hotfix-release.md": "626a61e9f0b423cc"
+   },
+   "type": "task"
+  },
+  "sdlc-write-tests": {
+   "files": {
+    "SKILL.md": "438552a804383a92",
+    "references/runner-conventions.md": "fcbaa156b2abd4d8"
+   },
+   "type": "task"
+  }
+ },
+ "stacks": [
+  "java"
+ ],
+ "version": "1.42.0"
+}

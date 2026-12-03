@@ -1,0 +1,110 @@
+# framework/spectral.yaml
+# OPTIONAL — Spectral lint rules for OpenAPI 3.x.
+#
+# Spectral is NOT required by the framework. The canonical OpenAPI lint is performed by the
+# G2 AI code review, which applies the rules enumerated in `framework/CODE-CHECK.md` "OpenAPI
+# Lint" section on every PR that touches docs/api/openapi.yaml.
+#
+# This file exists for teams that explicitly opt in to a deterministic linter (regulated
+# workloads, large API surface, teams that prefer a CI gate they can run locally in 100ms).
+# Enable per project in `agent.md §12.5` and uncomment the spectral_lint job in
+# `framework/pipelines/azure-pipelines.g2.yml`.
+#
+# When opted in:
+#   Apply to:  docs/api/openapi.yaml
+#   Run:       spectral lint docs/api/openapi.yaml --ruleset framework/spectral.yaml
+#   CI gate:   G2 spectral_lint job (project-enabled)
+
+extends:
+  - "spectral:oas"     # baseline OpenAPI rules
+  - "spectral:owasp"   # OWASP API Security Top 10 rules
+
+formats:
+  - oas3
+
+rules:
+  # -------------------------------------------------------------------- discoverability
+  operation-operationId:                error            # required: stable client-codegen anchor
+  operation-operationId-unique:         error
+  operation-summary:                    error            # one-line summary on every operation
+  operation-description:                error            # long-form description on every operation
+  operation-tags:                       error            # tag every operation for grouping
+
+  # -------------------------------------------------------------------- contract completeness
+  operation-success-response:           error            # at least one 2xx
+  operation-4xx-response:               warn             # encourage explicit error responses
+  operation-parameters:                 error
+  path-params:                          error
+  no-$ref-siblings:                     error            # $ref must stand alone per OpenAPI 3.0
+
+  # -------------------------------------------------------------------- examples mandatory
+  oas3-valid-media-example:             error
+  oas3-valid-schema-example:            error
+  oas3-missing-example:                 warn             # request and response bodies should have examples
+  no-empty-servers:                     error
+
+  # -------------------------------------------------------------------- naming & style
+  path-keys-no-trailing-slash:          error
+  paths-kebab-case:                                       # custom: paths use kebab-case
+    description: Path segments must be kebab-case (lower, hyphenated).
+    severity: error
+    given: "$.paths[*]~"
+    then:
+      function: pattern
+      functionOptions:
+        match: "^(/([a-z0-9]+(-[a-z0-9]+)*|\\{[a-zA-Z0-9_]+\\}))+$|^/$"
+
+  schema-names-pascal-case:                              # custom: schemas in components are PascalCase
+    description: Component schema names must be PascalCase.
+    severity: error
+    given: "$.components.schemas[*]~"
+    then:
+      function: pattern
+      functionOptions:
+        match: "^[A-Z][A-Za-z0-9]+$"
+
+  property-names-camel-case:                             # custom: properties are camelCase or snake_case
+    description: Schema property names must be camelCase or snake_case.
+    severity: warn
+    given: "$..properties[*]~"
+    then:
+      function: pattern
+      functionOptions:
+        match: "^[a-z][a-zA-Z0-9_]*$"
+
+  # -------------------------------------------------------------------- shared error model
+  error-uses-shared-schema:                              # custom: every 4xx/5xx references ErrorResponse
+    description: Every error response must use the shared ErrorResponse schema.
+    severity: error
+    given: "$.paths[*][*].responses['4*','5*'].content.application/json.schema"
+    then:
+      field: $ref
+      function: pattern
+      functionOptions:
+        match: ".*ErrorResponse$"
+
+  # -------------------------------------------------------------------- security
+  operation-security-defined:           error            # every operation declares its security
+  oas3-server-not-example.com:          warn
+
+  # -------------------------------------------------------------------- versioning
+  paths-include-version:                                 # custom: every path begins with /v<n>/
+    description: Paths must be versioned, e.g. /v1/orders.
+    severity: error
+    given: "$.paths[*]~"
+    then:
+      function: pattern
+      functionOptions:
+        match: "^/v[0-9]+/"
+
+# Override notes
+# --------------
+# Projects may extend (never weaken) this baseline by creating spectral.local.yaml in their repo:
+#
+#   extends:
+#     - "../framework/spectral.yaml"
+#   rules:
+#     paths-kebab-case: error           # may strengthen
+#     property-names-camel-case: error  # may strengthen
+#
+# Weakening (e.g. setting an `error` rule to `off`) requires an ADR per agent.md §11.

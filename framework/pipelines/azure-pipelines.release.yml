@@ -1,0 +1,165 @@
+# framework/pipelines/azure-pipelines.release.yml
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────────┐
+# │ REFERENCE *RELEASE* PIPELINE — a ROOT file, not a stage template. This is the RECOMMENDED   │
+# │ way to run G3.                                                                              │
+# │                                                                                             │
+# │ Copy it to your repo root as `azure-pipelines-release.yml`, then create a SECOND ADO         │
+# │ pipeline object pointing at it (the CI pipeline keeps pointing at `azure-pipelines.yml`):    │
+# │    az pipelines create --name "<project> Release (G3)" \                                     │
+# │      --repository <repo> --branch <default-branch> \                                         │
+# │      --yml-path azure-pipelines-release.yml --skip-run true                                  │
+# │                                                                                             │
+# │ WHY A SEPARATE PIPELINE: it has `trigger: none` and `pr: none`, so it is wired to NO branch   │
+# │ push and NO pull request. A feature branch physically cannot start it — there is nothing to  │
+# │ mis-scope, no `${{ if }}` to get wrong, no accidental 40-minute run on someone's WIP push.   │
+# │ You run it deliberately: "Run pipeline" in the UI, `az pipelines run`, a tag, or a cron.     │
+# │                                                                                             │
+# │ Day-1 shape: G3_Static only. Turn on the deploy tier (`runDeployTier: true`) once            │
+# │ docs/ops/platform-prerequisites-<env>.md records `gate_status: go` for the target            │
+# │ environment — see the sdlc-check-platform-prerequisites skill.                                │
+# └───────────────────────────────────────────────────────────────────────────────────────────┘
+#
+# Stages: Preflight → G3_Static → (optional) G3_Deploy.
+# G1 and G2 are NOT here — they belong on the commit/PR path (azure-pipelines.root.yml).
+
+# ── Triggers ────────────────────────────────────────────────────────────────────────────────
+# Manual by default. Both `none` values are deliberate: an unset `trigger:` means "every branch".
+trigger: none
+pr: none
+
+# ── OPTIONAL: nightly / weekly scheduled run. Uncomment and set the branch to your §12.1 branch.
+#    A schedule is the cheapest way to keep the security tier honest between releases.
+# schedules:
+#   - cron: "0 2 * * *"                 # 02:00 UTC daily — <adjust to your team's quiet hours>
+#     displayName: Nightly security sweep
+#     branches:
+#       include:
+#         - <default-branch>            # e.g. main
+#     always: true                      # run even when nothing changed (scanner rulesets move too)
+
+# ── OPTIONAL: run on release tags instead of (or as well as) manually. `trigger:` above must be
+#    REPLACED by this block — a file can only have one `trigger:` key.
+# trigger:
+#   branches:
+#     exclude:
+#       - '*'                           # no branch push ever starts this pipeline
+#   tags:
+#     include:
+#       - 'v*'                          # e.g. v1.4.0 — <adjust to your tag convention>
+
+parameters:
+  # Day-1 default is the static tier only. Flip to true when the platform gate is `go`.
+  # This pipeline has `trigger: none`, so it is already scoped by being manual. Override only
+  # if you also want a belt-and-braces branch guard — as a RUNTIME condition, never `${{ if }}`.
+  - name: stageCondition
+    type: string
+    default: "succeeded()"
+  - name: runDeployTier
+    type: boolean
+    default: false
+  - name: staticEgressPool
+    type: string
+    default: ''                         # G-9 / reachability: fixed-egress pool for jobs that reach
+                                        # staging (ZAP, E2E) in a deny-by-default tenant.
+  - name: securityBaselineFile
+    type: string
+    default: ''                         # §12.10 brownfield baseline; empty = strict.
+  - name: additionalImages              # the repo's other images, same G3_Deploy stage (§12.15) —
+    type: object                        # see azure-pipelines.g3-deploy.yml. Empty = one image.
+    default: []
+  - name: workingDirectory              # where the UI's package.json / Playwright config live (E2E)
+    type: string
+    default: '.'
+
+# ── Pipeline secrets come from the SAME linked ADO library variable group as the CI pipeline
+#    (azure-pipelines.root.yml). A group is invisible to a pipeline until its YAML references it, so
+#    without this block `adoPat` resolves to nothing and preflight fails (finding 3). Rex creates the
+#    group, adds `adoPat` as a Secret and authorizes this pipeline — you only paste the token value.
+variables:
+  - group: sdlc-pipeline-secrets            # same name as in azure-pipelines.root.yml
+
+stages:
+  # Preflight runs FIRST. A committed gate that references a missing script or an unset variable
+  # otherwise fails obscurely mid-run (or silently) — this turns that into one clear message up front.
+  # It also enforces the platform-prerequisites gate for `targetEnv`, which is what makes the deploy
+  # tier below safe to enable.
+  - stage: Preflight
+    displayName: Preflight — gates can actually run
+    jobs:
+      - job: preflight
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+          - script: python framework/pipelines/scripts/preflight.py
+            displayName: Verify scripts + variables + the platform gate
+            env:
+              # v1.38.0: declare WHICH stages this pipeline composes, so preflight requires only
+              # the secrets they actually read. Before this, `aiApiKey` was demanded
+              # unconditionally -- blocking a static-only adopter on an AI key that nothing in
+              # their pipeline reads. Leave it unset and every secret is required, as before.
+              requiredSecrets: g3_static
+              adoPat: $(adoPat)
+              # B1 — enforce the platform gate for the target env: preflight fails if
+              # docs/ops/platform-prerequisites-$(targetEnv).md is missing, not `gate_status: go`, or its
+              # recorded ci_identity != the pipeline's. Leave `targetEnv` unset to skip it ONLY while the deploy tier is off —
+              # with it on, targetEnv defaults to dev and the gate doc is always required (item 3). Set both in agent.md §12.9 / §12.14.
+              targetEnv:  $(targetEnv)
+              ciIdentity: $(ciIdentity)
+              # Item 3 — with the deploy tier on, the platform gate doc is always required.
+              runDeployTier: ${{ parameters.runDeployTier }}
+              deployAdditionalImages: ${{ convertToJson(parameters.additionalImages) }}
+          - script: python framework/pipelines/scripts/waiver-check.py --registry framework/agent.md
+            displayName: Enforce §12.11 waiver registry (expiry / third-renewal)
+            # Runs ONCE, early: fails the whole pipeline on an expired-but-active waiver or a waiver
+            # renewed ≥3× (amend the rule instead). The gates read the live active-waiver export
+            # themselves.
+
+  # ── G3 static tier — no registry, no staging, no platform gate required. ────────────────────
+  # `/`-prefixed: resolved from the repository root, so this file works wherever it is created from.
+  - template: /framework/pipelines/azure-pipelines.g3-static.yml
+    parameters:
+      dependsOnStage: Preflight         # this pipeline has no G2 stage to depend on
+      preflightStage: Preflight
+      securityBaselineFile: ${{ parameters.securityBaselineFile }}
+
+  # ── G3 deploy tier — OFF until the platform gate is `go`. ───────────────────────────────────
+  - ${{ if parameters.runDeployTier }}:
+    - template: /framework/pipelines/azure-pipelines.g3-deploy.yml
+      parameters:
+        stageCondition: ${{ parameters.stageCondition }}
+        staticEgressPool: ${{ parameters.staticEgressPool }}
+        securityBaselineFile: ${{ parameters.securityBaselineFile }}
+        additionalImages: ${{ parameters.additionalImages }}
+        preflightStage: Preflight      # G3-Deploy never runs after a red preflight, whatever its condition
+        workingDirectory: ${{ parameters.workingDirectory }}
+        # v1.37.1: a hostname is not a credential. Create a Docker Registry service connection
+        # and name it here — Docker@2 logs in with it. Without this the push fails `unauthorized`.
+        dockerRegistryServiceConnection: '<docker-registry-service-connection>'  # ← §12.9
+        containerRegistry: '<container-registry>'   # ← set per agent.md §12.9
+        imageName: '<image-name>'                   # ← set per agent.md §12.9
+
+# ⚠ BRANCH SCOPING — `Build.SourceBranch` IS A RUNTIME VARIABLE.
+# If you want this pipeline to refuse to run outside a release branch (belt-and-braces on top of
+# `trigger: none`), do it with a runtime stage `condition:`, NEVER with a compile-time `${{ if }}`.
+# At template-expansion time `Build.SourceBranch` is empty, so a `${{ if startsWith(...) }}` guard
+# evaluates against nothing and silently drops or silently keeps the stage — a gate that looks
+# configured and enforces nothing. The correct form, added to a stage:
+#
+#   condition: and(succeeded(),
+#                  startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+#
+# ── After G3: project-specific deploy stages ────────────────────────────────────────────────
+# Add them here, in THIS file, not in the CI root — that keeps a real deployment environment out
+# of the PR graph entirely (a `pr:` trigger compiles and evaluates every stage in its file).
+#
+#   - stage: Deploy_Staging
+#     displayName: Deploy to Staging
+#     dependsOn: G3_Deploy              # NOT `G3` — that stage id no longer exists after the split
+#     jobs:
+#       - deployment: deploy_staging
+#         environment: <environment-name>    # ADO Environment — approvals/checks live here
+#         pool: { vmImage: ubuntu-latest }
+#         strategy: { runOnce: { deploy: { steps: [ ... ] } } }
+#   - stage: Deploy_Prod                # manual approver: <release-approver-role>

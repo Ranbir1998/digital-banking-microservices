@@ -1,0 +1,736 @@
+# framework/pipelines/azure-pipelines.g3-static.yml
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────┐
+# │ THIS IS A STAGE *TEMPLATE*. It references scripts under framework/pipelines/scripts/.    │
+# │ G3-STATIC TIER — needs NOTHING beyond a checkout: no container registry, no deployed     │
+# │ environment, no staging URL. Every job here runs on a bare hosted agent, so a team can    │
+# │ adopt the security half of G3 on day one, before any platform work exists.               │
+# │ The gate ADAPTERS SHIP as reference implementations — sast-gate.py, osv-gate.py,          │
+# │ spec-trace.py, release-note.py, g3-post-comments.py, seed-baseline.py. Still              │
+# │ project-owned: the secret-scan adapter (ado-advanced-security-check.py OR the free        │
+# │ gitleaks fallback — see agent.md §8/§12). Run preflight.py first; see scripts/README.md.  │
+# └───────────────────────────────────────────────────────────────────────────────────────┘
+#
+# G3 (static tier) — Security, compliance & traceability checks that need no running app.
+# Imported as a stage template. Stage id: G3_Static.
+#
+# Jobs: SAST · OSS dependency + license · spec traceability · SBOM ·
+#       baseline verify (conditional) · release note · G3 PR summary comment.
+#
+# The deploy-dependent half of G3 (container build/validation, E2E, load/perf, DAST) lives in
+# azure-pipelines.g3-deploy.yml and depends on THIS stage. Import both via
+# azure-pipelines.g3.yml (backward-compatible composer) or run them from the standalone
+# azure-pipelines.release.yml release pipeline.
+#
+# Source proposal: slide 11 G3 — "OWASP Top 10 vulnerability scan · dependency vulnerability
+# audit · secret & credential detection · spec traceability verification · ADO work-item
+# linkage check."
+#
+# Additional: SAST, OSS dep + license, ADO Advanced Security Secret Scanning, SBOM.
+# All declared in agent.md §8. SonarQube is OPTIONAL — opt in per §12.5.
+
+parameters:
+  # WHEN this tier runs — a policy decision, so it belongs to the project, not to this template.
+  #
+  # The default reproduces the pre-v1.37.1 behaviour exactly: run on merge, not on pull requests.
+  # Override it from your own root pipeline to scope the tier by branch, tag or environment
+  # (agent.md §12.9) WITHOUT editing this file, which pipelines/README.md asks you not to do.
+  #
+  #   release branches only:
+  #     stageCondition: "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))"
+  #
+  #   BLOCKING PR VALIDATION — the static tier is checkout-only, so it can run on PRs. Combined
+  #   with a required branch policy this is the only configuration in which G3 can actually block
+  #   a merge, and it is what adoption-report.py scores green. It costs seven jobs per PR, so it
+  #   is a deliberate choice rather than the default:
+  #     stageCondition: "succeeded()"
+  #
+  # ⚠ This is a RUNTIME condition. Branch matching must never be a compile-time `${{ if }}` on
+  # Build.SourceBranch — that variable does not exist at template-expansion time, so the stage
+  # silently drops or silently stays: a no-op gate that looks green.
+  - name: stageCondition
+    type: string
+    default: "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))"
+  # dependsOnStage — the stage this tier waits for. Default 'G2' preserves the canonical
+  # G1 → G2 → G3 chain in the root pipeline. A standalone release pipeline that has no G2
+  # stage passes its own upstream stage id here (e.g. 'Preflight'); an empty string makes
+  # the stage independent.
+  - name: dependsOnStage
+    type: string
+    default: 'G2'
+  - name: maxAllowedSeverity
+    type: string
+    default: 'High'                        # findings ≥ this block; below it they are reported, not blocked (F-G09: set Medium to block Medium); critical / secret / touched-file always block
+  - name: generateSbom
+    type: boolean
+    default: true
+  # F41 — SPDX output is OPT-IN. The pinned osv-scanner (osvScannerVersion, v1.x) writes CycloneDX
+  # only: its own answer to `--format spdx-2-3` is "must be one of: table, vertical, json, markdown,
+  # sarif, gh-annotations, cyclonedx-1-4, cyclonedx-1-5". Requiring SPDX unconditionally made the SBOM
+  # job red on every run, for every adopter. CycloneDX is always produced and always required; set
+  # this true only together with an osv-scanner pin that writes SPDX.
+  - name: sbomSpdx
+    type: boolean
+    default: false
+  # F13 — brownfield traceability lower bound. spec-trace.py defaults to the last release tag, or the
+  # last 200 commits when no tag exists — which turns a brownfield repo's pre-adoption history red.
+  # Set this to the adoption commit (empty = unchanged behaviour) and the spec_traceability job passes
+  # it as --baseline-commit so only commits AFTER it are checked.
+  - name: traceabilityBaselineCommit
+    type: string
+    default: ''
+  # §9.1 — the Conventional Commits prefix (`feat(scope): US-1234 …`). false = a commit without one is a
+  # warning; true = spec-trace.py fails on it. A missing spec id always fails.
+  - name: requireConventionalPrefix
+    type: boolean
+    default: false
+  # --- Pinned scanner versions (override via §12.5 as you upgrade). Unpinned scanners can change
+  #     their JSON schema on any run and break the gate everywhere at once. ---
+  - name: banditVersion
+    type: string
+    default: '1.7.9'
+  # C9 — Bandit is an OPTIONAL Level-O Python-depth SAST lens (agent.md §12.5). Opengrep is the default
+  # multi-language engine; enable Bandit on a Python-heavy repo that wants a second, Python-specific
+  # pass. Off by default (it overlaps Opengrep and is noisy on assert/subprocess/random).
+  - name: enableBandit
+    type: boolean
+    default: false
+  # IaC misconfiguration — Trivy `config` (Level O, TOOLING-BOM.md §4.1): the security step the
+  # guidelines/devops.md §1.2 ladder lacks (V1–V4 check that infrastructure code deploys, not that it is
+  # safe). OPTIONAL and ADVISORY in v1.39.3: findings and scan failures end the job yellow, never red.
+  # Terraform, ARM, CloudFormation, Kubernetes, Helm and Dockerfiles directly; Bicep compiled to ARM.
+  - name: enableIacScan
+    type: boolean
+    default: false
+  - name: trivyVersion
+    type: string
+    default: 'v0.74.0'
+  # SHA-256 of trivy_<version>_Linux-64bit.tar.gz — bump BOTH together (scanner-pins.json records it).
+  - name: trivyChecksum
+    type: string
+    default: '2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a'
+  # C5 — Opengrep (LGPL-2.1 Semgrep fork) is the DEFAULT SAST engine: no telemetry, no forced
+  # registry fetch, inter-procedural taint restored. The Semgrep Registry moved to a licence that
+  # restricts *use* (not just distribution) in Dec 2024, and `--config=auto` forced metrics on and
+  # re-fetched rules every run — non-reproducible, and an outbound call the deny-by-default tenants in
+  # rex-devops-buddy.md G-9 cannot make. opengrepConfig defaults to the LOCAL shipped ruleset, so the
+  # gate needs no network. Point it at a mirrored community pack (e.g. AikidoSec/opengrep-rules, MIT)
+  # to widen coverage — a directory or a comma-separated list of local paths, never a live registry.
+  - name: opengrepConfig
+    type: string
+    default: 'framework/opengrep/forbidden-patterns.yml'
+  - name: opengrepVersion
+    type: string
+    default: 'v1.0.0'
+  # F-G08 — sha256 of the opengrep_manylinux_x86 asset of opengrepVersion; bump BOTH together
+  # (scanner-pins.json). A download that doesn't match fails the job — it is never run.
+  - name: opengrepChecksum
+    type: string
+    default: 'b2c8e7a619e98537bc3309ddbf228c50ded2fedb50a853ba9243d6bc94ef366a'
+  # F50 — scoping G3 to part of a SHARED repository (§12.15). `scanPaths`: what SAST, SCA and the SBOM
+  # read — space-separated, repo-relative, no spaces inside a path; default the whole checkout.
+  # `scanExcludePaths`: path prefixes (or globs) whose SAST/SCA findings the gates record as `excluded`
+  # and never judge — for a directory ANOTHER team owns and scans in its own pipeline. Not a waiver: no
+  # owner, no expiry, so it is for ownership boundaries only; debt you own goes in the baseline (§12.10).
+  - name: scanPaths
+    type: string
+    default: '.'
+  - name: scanExcludePaths
+    type: string
+    default: ''
+  # --- Brownfield baseline (empty = strict). Committed file per §12.10; when set, G3 scans the whole
+  #     app but blocks only NEW findings. Active waivers are NOT a committed file — they're generated
+  #     from the §12.11 registry each run by waiver-check.py, so expiry is always live. ---
+  - name: securityBaselineFile
+    type: string
+    default: ''
+  - name: securityBaselineAdoptGate         # F-G01 — the ONE gate whose current findings a PR may add to the baseline
+    type: string                            # (the reviewed --adopt-gate route); empty = the baseline may only shrink
+    default: ''
+  - name: waiverRegistry
+    type: string
+    default: 'framework/agent.md'          # holds the §12.11 table (each project owns its copy)
+  # C4 — the default SCA is osv-scanner (below), which is lockfile-native and needs NO NVD API key and
+  # NO database download. OWASP Dependency-Check (which did need `nvdApiKey`) is now an OPTIONAL JVM/.NET
+  # tool only; if a project wires it, it re-introduces its own `nvdApiKey` + `dependencyCheckVersion`
+  # parameters at that point. They are deliberately NOT declared here, so the default stack never asks
+  # for a key nothing reads. See framework/TOOLING-BOM.md §4.3.
+  # C4 — osv-scanner is the DEFAULT SCA + licence + source-SBOM tool. Lockfile-native (reads
+  # requirements.txt / package-lock.json directly), Apache-2.0, offline DB mode available.
+  - name: osvScannerVersion
+    type: string
+    default: 'v1.9.2'
+  # F-G08 — sha256 of osv-scanner_linux_amd64 (the release's osv-scanner_SHA256SUMS); bump with the version.
+  - name: osvScannerChecksum
+    type: string
+    default: 'd6af4b67fa5de658598bd2d445efb99e90d1734b3146962418719c4350ecb74b'
+  # Licence allowlist passed to osv-scanner to ENABLE licence collection (its `licenses` field). The
+  # authoritative four-class policy lives in osv-gate.py; this is the permissive+weak set so
+  # osv-scanner's own summary roughly agrees. osv-scanner's exit is ignored (|| true) so the adapter,
+  # not the scanner, decides — the T-1.3 lesson.
+  - name: licenseAllowlist
+    type: string
+    default: 'MIT,MIT-0,Apache-2.0,BSD-2-Clause,BSD-3-Clause,0BSD,ISC,CC0-1.0,Artistic-2.0,PSF-2.0,Python-2.0,BlueOak-1.0.0,Unlicense,Zlib,LGPL-2.1,LGPL-3.0,MPL-2.0,CDDL-1.0,EPL-2.0'
+  # Pinned like every other scanner, and for the same reason: a gate script parses this
+  # scanner's JSON. Moved off v8.18.4 in v1.38.0 — that version predates a rule that had been
+  # catching a plaintext credential. Secret detection MOVED TO G1 (C6) so it runs on the PR; the
+  # gitleaks/ADS parameters now live there.
+  # T-1.7 — the static tier has jobs that reach the network (SAST pulls its engine, deps queries the
+  # advisory DB, the secret scanner pulls its image, SBOM/post-comments reach GitHub and the ADO API).
+  # In a deny-by-default tenant those need a fixed-egress pool whose IP is allowlisted, exactly as the
+  # deploy tier already does. Empty = hosted agent (unchanged default).
+  - name: staticEgressPool
+    type: string
+    default: ''
+
+  # The pipeline's Preflight stage. When set, this stage depends on it directly and runs only if it is
+  # green: onboardingMode lets a gate run with G1 red, never with preflight red (a red preflight means a
+  # gate cannot run correctly — a missing script, secret or platform gate). Root passes 'Preflight'.
+  - name: preflightStage
+    type: string
+    default: ''
+
+stages:
+  - stage: G3_Static
+    displayName: G3 (static) — Security, compliance & traceability
+    ${{ if ne(parameters.dependsOnStage, '') }}:
+      dependsOn:
+        - ${{ parameters.dependsOnStage }}
+        - ${{ if and(ne(parameters.preflightStage, ''), ne(parameters.preflightStage, parameters.dependsOnStage)) }}:
+          - ${{ parameters.preflightStage }}
+    ${{ elseif ne(parameters.preflightStage, '') }}:
+      dependsOn: ${{ parameters.preflightStage }}
+    # E3: G3 runs on MERGE to the protected/release branch — NOT on pull requests. Without the
+    # `ne(Build.Reason, 'PullRequest')` guard the whole stage (SAST, deps, secret scan, SBOM) ran on
+    # every PR — slow and costly. The root `trigger:` already scopes non-PR builds to main +
+    # release/*, so excluding PR builds is what makes this "on merge" per agent.md §2.
+    #
+    # v1.37.1: scoping is now a PARAMETER (`stageCondition`, declared above), so a project can
+    # limit this tier by branch, tag or environment from its own root pipeline without editing
+    # this shared file. Previously the only documented way to do it was to edit the line below,
+    # which pipelines/README.md forbids — so the second of the two documented setup options
+    # could not be used at all.
+    ${{ if ne(parameters.preflightStage, '') }}:
+      condition: and(in(dependencies.${{ parameters.preflightStage }}.result, 'Succeeded', 'SucceededWithIssues'), ${{ parameters.stageCondition }})
+    ${{ else }}:
+      condition: ${{ parameters.stageCondition }}
+    jobs:
+
+      # ================================================================
+      # Phase A — Pre-deploy checks (no running app needed)
+      # ================================================================
+      # Everything in this stage is Phase A: it runs off a plain checkout on a
+      # hosted agent. Phase B (container build/validation) and Phase C (staging
+      # integration) moved to azure-pipelines.g3-deploy.yml, which dependsOn this
+      # stage — so a job here can never `dependsOn:` a job there (ADO job
+      # dependencies are stage-scoped). Where a cross-tier dependency used to
+      # exist it is noted inline below.
+
+      - job: sast
+        displayName: SAST (static analysis)
+        pool:                                  # T-1.7 — pulls the SAST engine; needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true           # so a PR-build changed-file diff can authenticate (E2)
+          - script: |
+              set -euo pipefail
+              # C5 — Opengrep is the DEFAULT multi-language SAST engine (Bandit is now an OPTIONAL
+              # Python-depth job, agent.md §12.5). PIN the version — an unpinned scanner can change its
+              # JSON schema on any run. --config is a PARAMETER pointing at a LOCAL ruleset, never a
+              # live registry (opengrepConfig; see the parameter note and G-9). Opengrep's JSON is
+              # Semgrep-schema-compatible, so sast-gate.py parses it unchanged.
+              OPENGREP_VERSION="${{ parameters.opengrepVersion }}"
+              # F11 — the Linux release asset is opengrep_manylinux_x86 (the glibc x86_64 build; the
+              # other assets are opengrep_musllinux_x86, opengrep_osx_arm64, opengrep_windows_x86.exe).
+              # There is no opengrep_linux_x86 asset, so the old name 404'd for v1.0.0.
+              curl -sSfL \
+                "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_manylinux_x86" \
+                -o opengrep
+              echo "${{ parameters.opengrepChecksum }}  opengrep" | sha256sum -c - \
+                || { echo "##vso[task.logissue type=error]the Opengrep download does not match the pinned opengrepChecksum (F-G08) — not run."; exit 2; }
+              chmod +x opengrep
+              # Exit is ignored (|| true) so sast-gate.py — not the scanner — decides pass/fail (T-1.3).
+              read -r -a SCAN_PATHS <<< "${{ parameters.scanPaths }}"    # F50
+              [ "${#SCAN_PATHS[@]}" -gt 0 ] || SCAN_PATHS=(.)
+              ./opengrep scan --config="${{ parameters.opengrepConfig }}" \
+                --json --output sast-opengrep.json "${SCAN_PATHS[@]}" || true
+              if [ ! -s sast-opengrep.json ]; then
+                echo "opengrep produced no report — cannot run the SAST gate." >&2
+                exit 2
+              fi
+            displayName: Run SAST (Opengrep, local ruleset)
+          - script: |
+              # Generate the live active-waiver list from the §12.11 registry (expiry is enforced
+              # authoritatively & early in the Preflight stage; here we just need the active ids).
+              python framework/pipelines/scripts/waiver-check.py \
+                --registry "${{ parameters.waiverRegistry }}" --export waivers-active.json   # F-G03: a failure stops the job — an incomplete, expired or over-renewed waiver
+              # PR-only changed-file set for the always-block "finding in a touched file" rule (§12.11).
+              # G3 runs on MERGE (no PR target), where this is a clean no-op; the touched-file rule is a
+              # PR-time concept, and secret/critical always-block need no git and fire regardless.
+              : > changed-files.txt
+              # v1.37.1: `$(System.PullRequest.TargetBranch)` is an ADO macro AND a bash
+              # command substitution. When the macro is undefined (any non-PR build) ADO
+              # leaves it literal and bash tries to RUN it -> 'command not found' in the
+              # log. Read ADO's env var instead; it is empty rather than executable.
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              if [ -n "$TB" ]; then
+                git fetch --no-tags --quiet origin     # authenticated via persistCredentials; fails loud if not
+                git diff --name-only "origin/$(echo "$TB" | sed 's|refs/heads/||')...HEAD" > changed-files.txt
+              fi
+              # --baseline / --waivers turn pre-existing findings into non-blocking debt and apply active
+              # §12.11 waivers, so G3 scans everything but blocks only NEW problems. Empty baseline = strict.
+              # Always-block rules (secret · critical · touched file) fail regardless of the baseline.
+              python framework/pipelines/scripts/sast-gate.py \
+                --max-severity "${{ parameters.maxAllowedSeverity }}" \
+                --inputs sast-opengrep.json \
+                --baseline "${{ parameters.securityBaselineFile }}" \
+                --waivers waivers-active.json \
+                --exclude-paths "${{ parameters.scanExcludePaths }}" \
+                --changed-files changed-files.txt
+            displayName: Enforce SAST severity gate
+          # v1.37.1 SECURITY FIX: this published '.' -- the whole checkout -- as an
+          # artifact. Only the scanner output and the gate findings are needed.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/sast-reports"
+              for f in sast-opengrep.json sast-bandit.json sast-gate-findings.json; do
+                [ -f "$f" ] && cp "$f" "$(Build.ArtifactStagingDirectory)/sast-reports/" || true
+              done
+            displayName: Stage sast-reports reports
+            condition: always()
+          - publish: "$(Build.ArtifactStagingDirectory)/sast-reports"
+            artifact: 'sast-reports'
+            condition: always()
+
+      # C9 — OPTIONAL Bandit (Level O, §12.5): a Python-specific depth pass alongside Opengrep.
+      - ${{ if eq(parameters.enableBandit, true) }}:
+        - job: bandit_sast
+          displayName: SAST — Bandit (optional, Python depth)
+          pool:
+            ${{ if ne(parameters.staticEgressPool, '') }}:
+              name: ${{ parameters.staticEgressPool }}
+            ${{ else }}:
+              vmImage: ubuntu-latest
+          steps:
+            - checkout: self
+              fetchDepth: 0
+              persistCredentials: true
+            - script: |
+                set -euo pipefail
+                pip install "bandit==${{ parameters.banditVersion }}"
+                read -r -a SCAN_PATHS <<< "${{ parameters.scanPaths }}"    # F50
+                [ "${#SCAN_PATHS[@]}" -gt 0 ] || SCAN_PATHS=(.)
+                bandit -r "${SCAN_PATHS[@]}" -f json -o sast-bandit.json -ll || true   # sast-gate.py decides pass/fail
+                python framework/pipelines/scripts/waiver-check.py \
+                  --registry "${{ parameters.waiverRegistry }}" --export waivers-active.json   # F-G03: a failure stops the job — an incomplete, expired or over-renewed waiver
+                : > changed-files.txt
+                TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+                if [ -n "$TB" ]; then
+                  git diff --name-only "origin/$(echo "$TB" | sed 's|refs/heads/||')...HEAD" > changed-files.txt || true
+                fi
+                python framework/pipelines/scripts/sast-gate.py \
+                  --max-severity "${{ parameters.maxAllowedSeverity }}" \
+                  --inputs sast-bandit.json \
+                  --baseline "${{ parameters.securityBaselineFile }}" \
+                  --waivers waivers-active.json \
+                  --exclude-paths "${{ parameters.scanExcludePaths }}" \
+                  --changed-files changed-files.txt
+              displayName: Run Bandit + gate
+
+      # OPTIONAL IaC misconfiguration scan (Trivy config) — ADVISORY: never fails the stage.
+      - ${{ if eq(parameters.enableIacScan, true) }}:
+        - job: iac_scan
+          displayName: IaC misconfiguration — Trivy config (optional, advisory)
+          pool:                                # downloads the pinned binary + its check bundle
+            ${{ if ne(parameters.staticEgressPool, '') }}:
+              name: ${{ parameters.staticEgressPool }}
+            ${{ else }}:
+              vmImage: ubuntu-latest
+          steps:
+            - checkout: self
+            - script: |
+                set -uo pipefail
+                advisory() { echo "##vso[task.logissue type=warning]IaC scan: $1"; \
+                             echo "##vso[task.complete result=SucceededWithIssues;]IaC scan is advisory"; exit 0; }
+                V="${{ parameters.trivyVersion }}"
+                TGZ="trivy_${V#v}_Linux-64bit.tar.gz"
+                curl -sSfL "https://github.com/aquasecurity/trivy/releases/download/${V}/${TGZ}" -o trivy.tgz \
+                  || advisory "could not download Trivy ${V} — nothing was scanned."
+                echo "${{ parameters.trivyChecksum }}  trivy.tgz" | sha256sum -c - \
+                  || advisory "Trivy ${V} does not match the pinned trivyChecksum — not run."
+                tar xzf trivy.tgz trivy
+                read -r -a SCAN_PATHS <<< "${{ parameters.scanPaths }}"    # F50
+                [ "${#SCAN_PATHS[@]}" -gt 0 ] || SCAN_PATHS=(.)
+                REPORTS=(); ARM_REPORTS=(); n=0
+                for p in "${SCAN_PATHS[@]}"; do
+                  n=$((n + 1))
+                  ./trivy config --quiet --format json --output "iac-trivy-${n}.json" \
+                    --skip-dirs framework --skip-dirs "**/node_modules" "$p" \
+                    || echo "##vso[task.logissue type=warning]IaC scan: Trivy failed on '$p'."
+                  REPORTS+=("iac-trivy-${n}.json")
+                done
+                # Trivy reads ARM JSON, not Bicep: compile each .bicep (same relative path) and scan that.
+                ARM="$(Agent.TempDirectory)/iac-arm"
+                mapfile -t BICEPS < <(find "${SCAN_PATHS[@]}" -name '*.bicep' -not -path '*/node_modules/*' \
+                                        -not -path './framework/*' -not -path 'framework/*' 2>/dev/null | sort -u)
+                if [ "${#BICEPS[@]}" -gt 0 ]; then
+                  for f in "${BICEPS[@]}"; do
+                    out="${ARM}/${f#./}.json"; mkdir -p "$(dirname "$out")"
+                    az bicep build --file "$f" --outfile "$out" \
+                      || echo "##vso[task.logissue type=warning]IaC scan: could not compile $f to ARM — not scanned."
+                  done
+                  ./trivy config --quiet --format json --output iac-trivy-arm.json "$ARM" \
+                    || echo "##vso[task.logissue type=warning]IaC scan: Trivy failed on the compiled Bicep."
+                  ARM_REPORTS+=(iac-trivy-arm.json)
+                fi
+                python framework/pipelines/scripts/iac-scan-report.py \
+                  --reports "${REPORTS[@]}" --arm-reports "${ARM_REPORTS[@]}" \
+                  --exclude-paths "${{ parameters.scanExcludePaths }}"
+              displayName: Trivy config scan (advisory — never blocks)
+            - script: |
+                mkdir -p "$(Build.ArtifactStagingDirectory)/iac-reports"
+                for f in iac-trivy-*.json iac-findings.json; do
+                  [ -e "$f" ] && cp "$f" "$(Build.ArtifactStagingDirectory)/iac-reports/" || true
+                done
+              displayName: Stage iac-reports
+              condition: always()
+            - publish: "$(Build.ArtifactStagingDirectory)/iac-reports"
+              artifact: 'iac-reports'
+              condition: always()
+
+      - job: oss_deps
+        displayName: OSS dependency + license check
+        pool:                                  # T-1.7 — queries the advisory DB; needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true           # so a PR-build changed-file diff can authenticate (E2)
+          - script: |
+              set -euo pipefail
+              # C4 — osv-scanner is the DEFAULT SCA + licence tool. Lockfile-native, so it reads
+              # requirements.txt / package-lock.json / go.mod / etc. directly — no NVD key, no database
+              # download before it can start (the two things that stopped Dependency-Check running on a
+              # bare hosted agent). Dependency-Check remains available as an OPTIONAL Level O tool for
+              # JVM/.NET (agent.md §12.5), where its analyzers are strong.
+              OSV_VERSION="${{ parameters.osvScannerVersion }}"
+              curl -sSfL \
+                "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" \
+                -o osv-scanner
+              echo "${{ parameters.osvScannerChecksum }}  osv-scanner" | sha256sum -c - \
+                || { echo "##vso[task.logissue type=error]the osv-scanner download does not match the pinned osvScannerChecksum (F-G08) — not run."; exit 2; }
+              chmod +x osv-scanner
+              # `--experimental-licenses=<allowlist>` ENABLES licence collection (populates each
+              # package's `licenses` field); the authoritative four-class policy is applied by
+              # osv-gate.py, which reads the raw licence list. osv-scanner exits non-zero on
+              # vulns/violations — ignored with `|| true` so the ADAPTER decides, never the scanner
+              # (T-1.3). Verify the flag against the pinned version; osv-scanner's CLI has moved licence
+              # flags between minor releases. F12 — v1.9.2 has NO `scan source` subcommand (it reads
+              # `source` as a path) and spells the flag `--experimental-licenses`, not `--licenses`.
+              read -r -a SCAN_PATHS <<< "${{ parameters.scanPaths }}"    # F50
+              [ "${#SCAN_PATHS[@]}" -gt 0 ] || SCAN_PATHS=(.)
+              ./osv-scanner --format json \
+                --experimental-licenses="${{ parameters.licenseAllowlist }}" \
+                --output osv.json --recursive "${SCAN_PATHS[@]}" || true
+              if [ ! -s osv.json ]; then
+                echo "osv-scanner produced no report — cannot run the OSS gate." >&2
+                exit 2   # reachability error = exit 2, never a silent pass
+              fi
+            displayName: osv-scanner (SCA + licences, lockfile-native)
+          - script: |
+              python framework/pipelines/scripts/waiver-check.py \
+                --registry "${{ parameters.waiverRegistry }}" --export waivers-active.json   # F-G03: a failure stops the job — an incomplete, expired or over-renewed waiver
+              # PR-only changed-file set (see the SAST job) — clean no-op on G3's merge-only runs.
+              : > changed-files.txt
+              # Read ADO's env var, not the `$(System.PullRequest.TargetBranch)` macro (which bash runs
+              # as a command on non-PR builds).
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              if [ -n "$TB" ]; then
+                git fetch --no-tags --quiet origin
+                git diff --name-only "origin/$(echo "$TB" | sed 's|refs/heads/||')...HEAD" > changed-files.txt
+              fi
+              # osv-gate.py applies the four SPDX classes and flows vuln + licence findings through
+              # _gatelib (baseline, scoped §12.11 waivers, always-block). It decides pass/fail.
+              python framework/pipelines/scripts/osv-gate.py \
+                --report osv.json \
+                --max-severity "${{ parameters.maxAllowedSeverity }}" \
+                --baseline "${{ parameters.securityBaselineFile }}" \
+                --waivers waivers-active.json \
+                --exclude-paths "${{ parameters.scanExcludePaths }}" \
+                --changed-files changed-files.txt
+            displayName: Enforce SCA + licence policy (osv-gate)
+          - publish: 'osv.json'
+            artifact: 'osv-scan'
+            condition: always()
+          # F22 — publish the gate findings file the baseline tools read. seed-baseline.py globs
+          # `*-gate-findings.json`; osv-gate.py writes osv-gate-findings.json, so without this the
+          # OSS gate reports "EXPECTED GATE DID NOT REPORT" and the baseline can't be seeded. This
+          # mirrors how the gitleaks job publishes its findings file. Only the gate findings (rule
+          # ids / paths / severities) are published — never raw scanner output with secrets.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/oss-gate"
+              for f in osv-gate-findings.json; do
+                [ -f "$f" ] && cp "$f" "$(Build.ArtifactStagingDirectory)/oss-gate/" || true
+              done
+            displayName: Stage oss-gate findings
+            condition: always()
+          - publish: "$(Build.ArtifactStagingDirectory)/oss-gate"
+            artifact: 'oss-gate-findings'
+            condition: always()
+
+      # ------------------------------------------------------------------
+      # SonarQube — REMOVED from the canonical G3 stage.
+      # G2's deterministic checks (lint/types) plus the buddy-side code review
+      # (the sdlc-review-code skill + CODE-CHECK.md) cover the per-PR quality concerns
+      # Sonar used to. For teams that want
+      # codebase-wide trend metrics (coverage trend, duplication density),
+      # SonarQube Community Edition can be enabled per project via
+      # agent.md §12.5. Set EnableSonarQube=true and uncomment a sonarqube
+      # job here, plus add framework/pipelines/sonar-quality-gate.json
+      # (project-owned; not shipped in this pack).
+      # ------------------------------------------------------------------
+
+      - job: g3_post_comments
+        displayName: Post G3 security summary to the PR
+        # The counterpart to G2's g2-post-comments.py: turns G3's artefact-only output into one PR
+        # comment (new findings first, baseline collapsed to a count). Runs even when a gate failed —
+        # that's exactly when the developer needs to see why. This is what makes the baseline visible
+        # so pre-existing findings become work instead of a silent amnesty (agent.md §12.10).
+        # TIER SPLIT: `dast_zap` was in this list before G3 was split into tiers. It now lives in
+        # the G3_Deploy stage, and ADO job dependencies cannot cross a stage boundary — so the ZAP
+        # findings are summarised by the deploy tier's own run instead. Secret scanning moved to G1
+        # (C6), so its findings surface on the PR there. The static findings (SAST, deps) aggregate here.
+        dependsOn: [sast, oss_deps]
+        condition: always()
+        pool:                                  # T-1.7 — posts to the ADO API; needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - download: current                 # pull every gate's published *-gate-findings.json
+          - script: pip install -r framework/pipelines/scripts/requirements-g3.txt
+            displayName: Install (requests)
+          - script: |
+              python framework/pipelines/scripts/g3-post-comments.py \
+                --findings-dir "$(Pipeline.Workspace)"
+            displayName: Post aggregated G3 summary comment
+            env:
+              ADO_PAT: $(adoPat)
+
+      # Only present when a brownfield baseline is configured (§12.10). Enforces the shrink-only
+      # invariant so a new finding can never be quietly appended to the baseline (that would turn the
+      # baseline into the amnesty it's meant to prevent).
+      - ${{ if ne(parameters.securityBaselineFile, '') }}:
+        - job: baseline_verify
+          displayName: Verify security baseline may only shrink
+          # TIER SPLIT: `dast_zap` dropped — it is a G3_Deploy job and job dependencies are
+          # stage-scoped. The shrink-only invariant is still enforced over every finding file
+          # published into this stage's workspace.
+          dependsOn: [sast, oss_deps]
+          condition: always()
+          pool:
+            vmImage: ubuntu-latest
+          steps:
+            - checkout: self
+              fetchDepth: 0
+              persistCredentials: true     # F-G01: fetch the target branch's baseline
+            - download: current
+            - script: |
+                set -euo pipefail
+                # F-G01 — on a PR, the TARGET branch's baseline is the reference: the PR's copy may only
+                # lose entries. (It used to compare the findings with the PR's own copy only, so a PR
+                # could add a finding and its baseline entry together.)
+                TARGET_ARG=()
+                TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+                if [ -n "$TB" ]; then
+                  git fetch --no-tags --quiet origin
+                  T="origin/${TB#refs/heads/}"
+                  if git cat-file -e "$T:${{ parameters.securityBaselineFile }}" 2>/dev/null; then
+                    git show "$T:${{ parameters.securityBaselineFile }}" > "$(Agent.TempDirectory)/target-baseline.json"
+                    TARGET_ARG=(--target-baseline "$(Agent.TempDirectory)/target-baseline.json")
+                  else
+                    TARGET_ARG=(--target-baseline none)
+                  fi
+                fi
+                # v1.38.0: --expect names the gates THIS TIER RAN. Without it, a gate that failed
+                # before writing its report contributes no ids, every id it would have found looks
+                # "resolved", and the verifier advised trimming them from the accepted-debt record.
+                # Only this template knows which jobs ran; the script cannot and should not guess.
+                python framework/pipelines/scripts/seed-baseline.py --verify \
+                  --findings-dir "$(Pipeline.Workspace)" \
+                  --expect sast,osv \
+                  --baseline "${{ parameters.securityBaselineFile }}" \
+                  --allow-adopt "${{ parameters.securityBaselineAdoptGate }}" \
+                  ${TARGET_ARG[@]+"${TARGET_ARG[@]}"}
+              displayName: seed-baseline --verify
+
+      - job: spec_traceability
+        displayName: Spec traceability + ADO linkage
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            fetchTags: true                    # spec-trace reads `git describe --tags` + log since last tag
+            persistCredentials: true           # spec-trace.py may fetch the target branch for ADO linkage (E2)
+          - script: pip install -r framework/pipelines/scripts/requirements-g3.txt
+            displayName: Install (requests — only used if ADO linkage runs)
+          - script: |
+              # Verifies (F43 — this list now says only what spec-trace.py actually checks):
+              #   - Every non-merge commit in range references a spec ID (US-####/TS-####, or a §9.1
+              #     TS-*-MAINT id). True merge commits are skipped: their changes are traced through
+              #     their parents (so ADO's "Merged PR NNNN:" merge commits are not offenders); a
+              #     squash commit is still checked.
+              #   - Every numeric spec ID resolves to an ADO work item: a 404 FAILS the check.
+              #     TS-*-MAINT ids are synthetic (§9.1) and are not looked up. Work-item STATE is not
+              #     checked, and neither is a spec's ado_sync_log.
+              #   - The Conventional Commits prefix: a warning per commit without one; a failure with
+              #     requireConventionalPrefix: true.
+              # Implements two slide-11 G3 named checks:
+              #   - "spec traceability verification"
+              #   - "ADO work-item linkage check"
+              # --check-ado-linkage DEGRADES to warn-only if ADO is unreachable — a connectivity
+              # problem never turns a clean build red (see the reachability guidance, §8/G-9).
+              # F13 — when a brownfield baseline commit is configured, bound the scan at it so
+              # pre-adoption history isn't flagged (see the traceabilityBaselineCommit parameter).
+              BASELINE_COMMIT="${{ parameters.traceabilityBaselineCommit }}"
+              BL_ARG=""
+              if [ -n "$BASELINE_COMMIT" ]; then
+                BL_ARG="--baseline-commit $BASELINE_COMMIT"
+              fi
+              PREFIX_ARG=""
+              if [ "${{ parameters.requireConventionalPrefix }}" = "True" ] || [ "${{ parameters.requireConventionalPrefix }}" = "true" ]; then
+                PREFIX_ARG="--require-conventional-prefix"
+              fi
+              python framework/pipelines/scripts/spec-trace.py \
+                --commits-since-last-release \
+                --check-ado-linkage \
+                $BL_ARG $PREFIX_ARG
+            displayName: Spec traceability check
+            env:
+              ADO_PAT: $(adoPat)
+
+      - job: sbom
+        displayName: Generate SBOM
+        # The SBOM (CycloneDX + SPDX) is a RELEASE ATTESTATION / AUDIT artefact, NOT a gate input —
+        # no job reads it to pass/fail. Its consumers are Rex's pre-handoff checklist (SBOM attached)
+        # and the release note. Published for governance/audit + downstream vuln tooling. (agent.md §8.)
+        condition: eq('${{ parameters.generateSbom }}', 'true')
+        pool:                                  # T-1.7 — reaches GitHub for advisory/SBOM data; needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - script: |
+              set -euo pipefail
+              # C4 — SOURCE SBOM from osv-scanner (syft retired). osv-scanner already runs for SCA, so
+              # the source SBOM is a by-product of a tool that is here anyway; the IMAGE SBOM — the one
+              # that actually ships — comes from Trivy in the deploy tier. The pinned v1.x emits
+              # CycloneDX 1.4/1.5 only; SPDX is opt-in (sbomSpdx, F41). Verify the format flags
+              # against the pinned version — tests/test_g3_deploy_condition_and_sbom.py does.
+              OSV_VERSION="${{ parameters.osvScannerVersion }}"
+              curl -sSfL \
+                "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" \
+                -o osv-scanner
+              echo "${{ parameters.osvScannerChecksum }}  osv-scanner" | sha256sum -c - \
+                || { echo "##vso[task.logissue type=error]the osv-scanner download does not match the pinned osvScannerChecksum (F-G08) — not run."; exit 2; }
+              chmod +x osv-scanner
+              # F21 — v1.9.2 has NO `scan source` subcommand, and the all-packages flag is spelled
+              # `--experimental-all-packages` (`--all-packages` is v2-only). osv-scanner's exit is
+              # ignored (|| true) exactly as in the SAST/SCA jobs, but the SBOM is a deliverable, so
+              # an empty/missing output below must FAIL the job — a silent-green SBOM is worse than
+              # a red one. F50 — the SBOM describes `scanPaths`, like the SCA job; `scanExcludePaths`
+              # is a gate-side filter and does not remove packages from the SBOM.
+              read -r -a SCAN_PATHS <<< "${{ parameters.scanPaths }}"
+              [ "${#SCAN_PATHS[@]}" -gt 0 ] || SCAN_PATHS=(.)
+              ./osv-scanner --format cyclonedx-1-5 --experimental-all-packages \
+                --output sbom.cdx.json --recursive "${SCAN_PATHS[@]}" || true
+              if [ ! -s sbom.cdx.json ]; then
+                echo "osv-scanner produced no CycloneDX SBOM — failing rather than shipping a green no-op." >&2
+                exit 2
+              fi
+              # F-G14 — a well-formed SBOM listing no component describes nothing (a wrong scanPaths, a
+              # lockfile the scanner didn't read): it fails like a missing one.
+              python3 -c "import json,sys; c=json.load(open('sbom.cdx.json',encoding='utf-8')).get('components') or []; print(f'SBOM: {len(c)} component(s)'); sys.exit(0 if c else 1)" \
+                || { echo "##vso[task.logissue type=error]the SBOM lists 0 components — check scanPaths and the lockfiles (F-G14)."; exit 2; }
+              # F41 — SPDX only when asked for (sbomSpdx), and then it is required like CycloneDX.
+              SBOM_SPDX="${{ parameters.sbomSpdx }}"
+              if [ "${SBOM_SPDX,,}" = "true" ]; then
+                ./osv-scanner --format spdx-2-3 --experimental-all-packages \
+                  --output sbom.spdx.json --recursive "${SCAN_PATHS[@]}" || true
+                if [ ! -s sbom.spdx.json ]; then
+                  echo "sbomSpdx is true but osv-scanner ${OSV_VERSION} produced no SPDX SBOM — pin an osv-scanner that writes spdx-2-3, or set sbomSpdx false." >&2
+                  exit 2
+                fi
+              else
+                echo "SPDX SBOM not requested (sbomSpdx: false) — CycloneDX only."
+              fi
+            displayName: Generate SBOM (CycloneDX; SPDX when sbomSpdx, osv-scanner)
+          - script: |
+              set -euo pipefail
+              # T-6.2 — turn the SBOM into THIRD-PARTY-NOTICES so a deliverable carries the notices its
+              # dependencies' licences require (Apache-2.0 §4(d), BSD). Generated, never hand-edited.
+              if [ -s sbom.cdx.json ]; then
+                python framework/pipelines/scripts/third-party-notices.py \
+                  --sbom sbom.cdx.json --out THIRD-PARTY-NOTICES.md
+              else
+                echo "No CycloneDX SBOM produced — skipping THIRD-PARTY-NOTICES."
+              fi
+            displayName: Generate THIRD-PARTY-NOTICES from the SBOM
+            condition: always()
+          # v1.37.1 SECURITY FIX: this published '.' -- the whole checkout -- as an
+          # artifact. Only the SBOM documents + the generated notices are the release attestation.
+          - script: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/sbom"
+              for f in sbom.cdx.json sbom.spdx.json THIRD-PARTY-NOTICES.md; do
+                [ -f "$f" ] && cp "$f" "$(Build.ArtifactStagingDirectory)/sbom/" || true
+              done
+            displayName: Stage sbom reports
+            condition: always()
+          - publish: "$(Build.ArtifactStagingDirectory)/sbom"
+            artifact: 'sbom'
+            condition: always()
+
+      - job: release_note
+        displayName: Generate release manifest + notes
+        # TIER SPLIT: container_validation / e2e_tests / perf_tests / dast_zap moved to G3_Deploy and
+        # can no longer be named here (job dependencies are stage-scoped). A release note is now
+        # drafted once the STATIC tier is green. If your release process requires the note to reflect
+        # a fully validated build, run the release pipeline (azure-pipelines.release.yml) and treat
+        # the note as final only when G3_Deploy is also green — or move this job into G3_Deploy.
+        dependsOn: [sast, oss_deps, spec_traceability]
+        condition: succeeded()
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # release-note reads git history for merged spec ids
+          - download: current                  # pull the *-gate-findings.json for the scan-results table
+          - script: |
+              # Auto-builds the release note from merged spec IDs (the sdlc-write-release-note skill).
+              python framework/pipelines/scripts/release-note.py \
+                --output "docs/releases/$(Build.BuildId).md" \
+                --include-scan-results \
+                --findings-dir "$(Pipeline.Workspace)"
+            displayName: Draft release note
+            env:
+              ADO_PAT: $(adoPat)
+          - publish: 'docs/releases/'
+            artifact: 'release-notes'
+
+# Gate semantics (static tier):
+#   - Any finding at or above ${{ parameters.maxAllowedSeverity }} blocks the merge.
+#   - License-policy violations block. Waivers require ADR-linked entries in agent.md §12.10.
+#   - A detected secret always blocks, regardless of the baseline.
+#   - The SBOM is a release attestation, not a gate input.
+#   - The deploy-dependent checks (container validation, E2E, load/perf, DAST) run in the
+#     G3_Deploy stage — see azure-pipelines.g3-deploy.yml.

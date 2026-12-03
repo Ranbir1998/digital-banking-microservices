@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<!DOCTYPE module PUBLIC
+    "-//Checkstyle//DTD Checkstyle Configuration 1.3//EN"
+    "https://checkstyle.org/dtds/configuration_1_3.dtd">
+<!--
+  framework/pipelines/checkstyle-fp.xml — the Forbidden Patterns for Java, run by G2's lint_java job.
+
+  The Java counterpart of Ruff's narrowed `select` in lint_types_python: only the FP rules, never a
+  style guide, so a brownfield repo is not turned red on day one by formatting it never agreed to.
+  Formatting is the project's own choice (Spotless, when the build declares it).
+
+    FP-01  empty catch block (EmptyCatchBlock — a catch with an explanatory comment passes)
+           · catching Throwable / Error (IllegalCatch — the Java `except:`)
+    FP-02  System.out / System.err / printStackTrace() in place of the project logger
+    FP-09  @SuppressWarnings with no `// reason:` on the same line
+
+  Point lint_java at a project copy (checkstyleConfig) to add rules; keep these.
+-->
+<module name="Checker">
+  <property name="severity" value="error"/>
+  <property name="charset" value="UTF-8"/>
+  <module name="TreeWalker">
+    <module name="EmptyCatchBlock">
+      <property name="id" value="FP-01"/>
+      <message key="catch.block.empty"
+               value="FP-01: empty catch block. Catch a specific exception and log context, or say why it is safe to ignore."/>
+    </module>
+    <module name="IllegalCatch">
+      <property name="id" value="FP-01"/>
+      <property name="illegalClassNames" value="Throwable, java.lang.Throwable, Error, java.lang.Error"/>
+      <message key="illegal.catch"
+               value="FP-01: catching ''{0}'' swallows errors the JVM needs to surface. Catch the specific exception."/>
+    </module>
+    <module name="RegexpSinglelineJava">
+      <property name="id" value="FP-02"/>
+      <!-- Outside string literals only: any balanced "..." before the match is skipped first. -->
+      <property name="format" value="^(?:[^&quot;\\]|\\.|&quot;(?:[^&quot;\\]|\\.)*&quot;)*?(?:\bSystem\s*\.\s*(?:out|err)\s*\.\s*print|\.printStackTrace\s*\(\s*\))"/>
+      <property name="ignoreComments" value="true"/>
+      <property name="message" value="FP-02: console output in place of the project logger (agent.md §5)."/>
+    </module>
+    <module name="RegexpSinglelineJava">
+      <property name="id" value="FP-09"/>
+      <property name="format" value="^(?!.*//\s*reason:).*@SuppressWarnings\s*\("/>
+      <property name="ignoreComments" value="false"/>
+      <property name="message" value="FP-09: @SuppressWarnings needs a `// reason:` comment on the same line."/>
+    </module>
+  </module>
+</module>

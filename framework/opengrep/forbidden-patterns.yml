@@ -1,0 +1,128 @@
+# Opengrep rules for the Forbidden Patterns that belong to a SAST engine (C5).
+#
+# Scope is deliberately FP-05 and FP-10 ONLY. The other quality/style Forbidden Patterns
+# (FP-01/02/03/04/08/09) are enforced by Ruff and ESLint in G2 (C3) — a SAST scanner is the wrong tool
+# for them. FP-06/07 (inline prompts, monolithic graphs) are threshold heuristics and ship as advisory
+# checks (C7). This file is what Opengrep loads by default (opengrepConfig), so the gate needs NO live
+# registry fetch — the G-9 requirement for deny-by-default tenants.
+#
+# These are REFERENCE rules using pattern-regex so they are language-agnostic and dependency-free.
+# Tune them to the project and, where precision matters, replace a rule with an AST / taint rule
+# (Opengrep restores inter-procedural taint analysis). A false positive is silenced per-occurrence by a
+# scoped §12.11 waiver (v1.38.0), not by disabling the rule repo-wide.
+rules:
+  # F-G07 — FP-05 is three rules, one per shape a credential takes. The old single regex needed `\b` around
+  # the key word (so `DB_PASSWORD`, `db_password`, `AZURE_CLIENT_SECRET` never matched: `_` is a word
+  # character), an unquoted key (a JSON `"password":` never matched) and a quoted value (an `.env` line or a
+  # connection string's `Password=` never matched). sast-gate.py marks every `fp-05-*` finding `is_secret`,
+  # so it always blocks and can't be baselined; only a waiver naming its file excuses it (F-G02).
+  - id: fp-05-hardcoded-credential
+    message: >-
+      FP-05: a secret/credential appears to be hard-coded. Read it from configuration or a secret
+      store (agent.md §5) — never commit it.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      exclude:
+        - "*.md"
+        - "tests/**"
+        - "test/**"
+        - "**/*_test.*"
+        - "**/*.test.*"
+        - "**/fixtures/**"
+        - "**/*.example"
+        - "**/*.sample"
+    patterns:
+      # a key that ENDS in a secret word (DB_PASSWORD, client.secret, "password"), = or :, a QUOTED literal
+      - pattern-regex: '(?i)(?<![a-z0-9])(?:[a-z0-9]+[_.-])*(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token|client[_-]?secret|private[_-]?key)(?:[_-](?:key|value))?[''"]?\s*[:=]\s*[''"][^''"\s$#{}<>%]{6,}[''"]'
+
+  - id: fp-05-hardcoded-credential-config
+    message: >-
+      FP-05: a secret/credential appears to be hard-coded in a configuration file. Read it from a
+      secret store or the pipeline's secret variables (agent.md §5) — never commit it.
+    severity: ERROR
+    languages: [generic]
+    # Config files only: every file that is not source code. (An `include:` list misses a root `.env`
+    # in Opengrep, so the code extensions are excluded instead.) JSON is rule 1's: its values are quoted.
+    paths:
+      exclude:
+        - "*.py"
+        - "*.js"
+        - "*.mjs"
+        - "*.cjs"
+        - "*.ts"
+        - "*.tsx"
+        - "*.jsx"
+        - "*.java"
+        - "*.kt"
+        - "*.kts"
+        - "*.scala"
+        - "*.groovy"
+        - "*.cs"
+        - "*.vb"
+        - "*.go"
+        - "*.rb"
+        - "*.php"
+        - "*.rs"
+        - "*.swift"
+        - "*.c"
+        - "*.h"
+        - "*.cc"
+        - "*.cpp"
+        - "*.hpp"
+        - "*.m"
+        - "*.sh"
+        - "*.bash"
+        - "*.ps1"
+        - "*.psm1"
+        - "*.sql"
+        - "*.html"
+        - "*.vue"
+        - "*.svelte"
+        - "*.md"
+        - "*.json"
+        - "**/*.example"
+        - "**/*.sample"
+        - "**/fixtures/**"
+        - "tests/**"
+        - "test/**"
+    patterns:
+      # a whole `KEY=value` / `key: value` line, value UNQUOTED (an .env file, application.properties, YAML).
+      # In code an unquoted value is a variable, so this rule reads config files only. A ${VAR}, $(...),
+      # <placeholder>, {{ template }} or %VAR% reference is not a secret.
+      - pattern-regex: '(?im)^[ \t]*(?:export[ \t]+)?(?:[a-z0-9]+[_.-])*(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token|client[_-]?secret|private[_-]?key)(?:[_-](?:key|value))?[ \t]*[:=][ \t]*[^\s''"#$<>{}%()]{6,}[ \t]*\r?$'
+
+  - id: fp-05-connection-string-password
+    message: >-
+      FP-05: a connection string carries a password. Use the platform's secret store or a managed
+      identity (agent.md §5) — never commit it.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      exclude:
+        - "*.md"
+        - "tests/**"
+        - "test/**"
+        - "**/*_test.*"
+        - "**/*.test.*"
+        - "**/fixtures/**"
+        - "**/*.example"
+        - "**/*.sample"
+    patterns:
+      # `...;Password=...;` after another `key=value;` segment (Server=…;User Id=…;Password=…;) — the shape
+      # of a connection string, not a `password = x;` statement in code
+      - pattern-regex: '(?i)[a-z][a-z ]*=[^;''"\n]*;\s*(?:password|pwd)\s*=\s*[^;''"\s$<>{}%]{6,}'
+
+  - id: fp-10-sql-string-concatenation
+    message: >-
+      FP-10: SQL statement built by string concatenation or interpolation — use parameterized queries
+      or the ORM. Concatenated SQL is an injection vector.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      exclude:
+        - "*.md"
+        - "tests/**"
+        - "test/**"
+    patterns:
+      - pattern-regex: '(?i)\b(execute|executemany|executescript|query|raw|cursor\.execute)\s*\(\s*[fF]?[''"].*(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\b.*([''"]\s*[+%]|\{|\$\{|\.format\s*\()'

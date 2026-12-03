@@ -1,0 +1,14 @@
+# Dependencies for the G3 gate scripts that call the ADO REST API.
+# Installed by azure-pipelines.g3.yml before the jobs that need network I/O:
+#   pip install -r framework/pipelines/scripts/requirements-g3.txt
+#
+# The gate ADAPTERS themselves (sast-gate/license-gate/zap-gate/_gatelib/flake-check) and
+# release-note.py are stdlib-only and need NOTHING here. Only the ADO-posting / linkage paths do:
+#   - g3-post-comments.py        → posts the summary comment to the PR
+#   - spec-trace.py --check-ado-linkage → resolves work items (optional; degrades if absent)
+
+# F40 — PINNED, not a range. osv-scanner reads a requirements line literally: `requests>=2.31,<3.0`
+# became the version "2.31,<3.0", which matched every requests advisory ever published (2014 ones
+# included) and added 8 blocking findings to EVERY adopter's G3, from the pack's own file. A pin
+# also makes the gate scripts reproducible. 2.34.2: no OSV advisories when pinned (2026-10-05).
+requests==2.34.2

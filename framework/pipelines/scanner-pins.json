@@ -1,0 +1,131 @@
+{
+  "_comment": "Every pinned scanner, in one place, with the date its pin was last reviewed. A pinned scanner is a dependency; an unmaintained dependency becomes a blind spot. preflight.py (every run, no flag) warns past `review_every_days` and fails past the grace period, reusing the ageing pattern already proven by agent.md 12.11 waiver expiry and advisory_until.",
+  "schema": 1,
+  "review_every_days": 180,
+  "grace_days": 90,
+  "_why": [
+    "v1.37.1 pinned gitleaks to v8.18.4 because an unpinned scanner can change its JSON schema on any run and break the gate everywhere at once. Pinning was right. But a pin that is never revisited silently loses detections: v8.18.4 predates the curl-auth-user rule, so a plaintext credential a previous version caught became invisible to the gate. Same bytes, same command, only the tag changed.",
+    "The cost runs both ways. An older ruleset is also a looser one, which inflates false positives and pushes teams towards the blanket waivers that finding 26 was about.",
+    "So the pin is not the problem and neither is the version. The problem is that nothing made the pin's age visible. This file does."
+  ],
+  "scanners": [
+    {
+      "name": "gitleaks",
+      "parameter": "gitleaksVersion",
+      "version": "v8.21.2",
+      "digest_parameter": "gitleaksDigest",
+      "digest": "sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46",
+      "reviewed": "2026-10-05",
+      "verified_by": "F33 (2026-10-05): the official v8.21.2 release binary (sha256 checked against the release's checksums.txt), run with framework/pipelines/gitleaks.toml over two `curl -u` / `curl --user` lines with dummy credentials, reported curl-auth-user on both; v8.18.4, same test, reported nothing. Digest = the tag's OCI index (linux amd64 + arm64), identical from the registry API and the Docker Hub API; tag last updated 2024-10-28, the release date.",
+      "note": "Moved off v8.18.4, which predates the curl-auth-user rule. The digest is pinned and wins over the tag, so bump BOTH together (resolve the new digest from the registry, e.g. `docker buildx imagetools inspect zricethezav/gitleaks:<tag>`); G1 fails if gitleaksDigest and gitleaksVersion disagree. Re-run the curl-auth-user check above on every bump."
+    },
+    {
+      "name": "ruff",
+      "parameter": "ruffVersion",
+      "version": "0.6.9",
+      "reviewed": "2026-09-28",
+      "verified_by": "C3 lint layer",
+      "note": "Lint + style, Python (G2). Enforces FP-01 (S110/E722), FP-02 (T201), FP-03 (B006), FP-08 (ASYNC2xx), FP-09 (PGH004). MIT, fully local, no telemetry."
+    },
+    {
+      "name": "mypy",
+      "parameter": "mypyVersion",
+      "version": "1.11.2",
+      "reviewed": "2026-09-28",
+      "verified_by": "C3 type layer",
+      "note": "Type checking, Python (G2). Runs incrementally on brownfield (--follow-imports=skip). MIT."
+    },
+    {
+      "name": "checkstyle",
+      "parameter": "checkstyleVersion",
+      "version": "14.1.0",
+      "checksum_parameter": "checkstyleChecksum",
+      "checksum": "51e2bc7fed1bb56808aa39045f655a316194997acd24bac5195253dcf342b380",
+      "reviewed": "2026-10-09",
+      "verified_by": "v1.39.4: checkstyle-14.1.0-all.jar (release 2026-08-30) downloaded from the GitHub release and sha256 computed locally (the release publishes no checksum file); run on Temurin JRE 21 with framework/pipelines/checkstyle-fp.xml over sample files — every planted FP-01/02/09 violation reported, the clean file and a forbidden call inside a string literal not. 14.2.0 / 14.3.0 (2026-09-27) were skipped as too new.",
+      "note": "Java FP lint (G2 lint_java), FP rules only (checkstyle-fp.xml). LGPL-2.1, local, no telemetry. Needs JRE 21+ (13.x/14.x): the job runs it on the agent's preinstalled JDK 21. Bump checkstyleVersion and checkstyleChecksum TOGETHER."
+    },
+    {
+      "name": "jacoco",
+      "parameter": "jacocoVersion",
+      "version": "0.8.14",
+      "reviewed": "2026-10-09",
+      "verified_by": "v1.39.4: org.jacoco:jacoco-maven-plugin:0.8.14 on Maven Central (2025-10-11); 0.8.15 (2026-06-04) is the latest. diff-cover 10.6.0 run locally over a JaCoCo XML with --src-roots maps it to repo paths and gates changed lines. A Maven/Gradle run on an adopter pipeline is still to confirm.",
+      "note": "Java coverage (G1 unit_tests_java), attached from the command line (Maven) or an init script (Gradle) — the project's build needs no change. EPL-2.0."
+    },
+    {
+      "name": "dotnet-format",
+      "parameter": "dotnetVersion",
+      "version": "10.x",
+      "reviewed": "2026-10-09",
+      "verified_by": "v1.39.4: ships inside the .NET SDK (since .NET 6), so the SDK channel is the pin — 10.x, the current LTS (.NET 8 support ends 2026-11-10); not run locally (no SDK on the authoring machine).",
+      "note": ".NET format/style/analyzer check (G2 lint_dotnet, `dotnet format --verify-no-changes`); also the SDK G1's unit_tests_dotnet runs on. Rules and severities come from the project's .editorconfig. MIT."
+    },
+    {
+      "name": "bandit",
+      "parameter": "banditVersion",
+      "version": "1.7.9",
+      "reviewed": "2026-09-22",
+      "verified_by": "shipped default, unchanged",
+      "note": "Python-only SAST. OPTIONAL (Level O) -- Opengrep is the default SAST engine; Bandit adds Python-specific depth when a project opts in. It runs alongside Opengrep, not instead of it, and is off by default."
+    },
+    {
+      "name": "trivy",
+      "parameter": "trivyVersion",
+      "version": "v0.74.0",
+      "checksum_parameter": "trivyChecksum",
+      "checksum": "2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a",
+      "reviewed": "2026-10-06",
+      "verified_by": "v1.39.3: trivy_0.74.0_Linux-64bit.tar.gz sha256 checked against the release's checksums.txt and re-computed locally; `trivy config` run over a sample with a public S3 bucket, an open SSH security group, a Dockerfile running as root and a Bicep storage account (compiled to ARM) with HTTP + TLS1_0 — every planted misconfiguration reported. v0.75.0 (2026-10-01) was skipped as too new.",
+      "note": "IaC misconfiguration (G3-Static, `enableIacScan`). OPTIONAL and ADVISORY in v1.39.3 — never blocks. Trivy does not read Bicep: the job compiles each .bicep to ARM first. Bump trivyVersion and trivyChecksum TOGETHER."
+    },
+    {
+      "name": "opengrep",
+      "parameter": "opengrepVersion",
+      "version": "v1.0.0",
+      "reviewed": "2026-10-27",
+      "verified_by": "C5 SAST engine (replaced Semgrep) | 2026-10-27: opengrep_manylinux_x86 of v1.0.0 downloaded from the GitHub release and sha256 computed locally (the release publishes no checksum file), F-G08.",
+      "note": "LGPL-2.1 Semgrep fork, no telemetry, inter-procedural taint. Semgrep-schema-compatible JSON (sast-gate.py parses it unchanged). opengrepConfig points at a LOCAL ruleset (framework/opengrep/forbidden-patterns.yml) — never --config=auto. Own rules cover FP-05/FP-10 only; the quality FPs are Ruff/ESLint (C3). Verify the download asset name and CLI against this pin.",
+      "checksum_parameter": "opengrepChecksum",
+      "checksum": "b2c8e7a619e98537bc3309ddbf228c50ded2fedb50a853ba9243d6bc94ef366a"
+    },
+    {
+      "name": "osv-scanner",
+      "parameter": "osvScannerVersion",
+      "version": "v1.9.2",
+      "reviewed": "2026-10-27",
+      "verified_by": "C4 SCA + licence + source SBOM | 2026-10-27: osv-scanner_linux_amd64 sha256 from the release's osv-scanner_SHA256SUMS, re-computed locally (match), F-G08.",
+      "note": "Default SCA, OSS-licence and source-SBOM tool (C4, replaced Dependency-Check + syft). Lockfile-native, Apache-2.0, offline DB mode available. osv-gate.py applies the four SPDX licence classes. Verify the --licenses / --format CLI against this pin; osv-scanner has moved those flags between minor releases.",
+      "checksum_parameter": "osvScannerChecksum",
+      "checksum": "d6af4b67fa5de658598bd2d445efb99e90d1734b3146962418719c4350ecb74b"
+    },
+    {
+      "name": "dependency-check",
+      "parameter": "dependencyCheckVersion",
+      "version": "9.0.7",
+      "reviewed": "2026-09-22",
+      "verified_by": "shipped default, unchanged",
+      "note": "Needs a free NVD API key on a hosted agent -- see nvdApiKeyVariable."
+    },
+    {
+      "name": "grype",
+      "parameter": "grypeVersion",
+      "version": "v0.120.0",
+      "reviewed": "2026-10-27",
+      "verified_by": "F55: release asset grype_0.120.0_linux_amd64.tar.gz exists (GitHub API); v6 DB schema since v0.88.0. Image scan run still to confirm on an adopter pipeline. | 2026-10-27: grype_0.120.0_linux_amd64.tar.gz sha256 from the release's grype_0.120.0_checksums.txt, F-G08.",
+      "note": "Container image scanning. Off by default (containerScanMode: not-applicable). v0.79.6 read the retired v5 DB and could not scan at all (F55) — keep the pin on a release whose DB Anchore still builds.",
+      "checksum_parameter": "grypeChecksum",
+      "checksum": "a5a1218dce63acdac152a6b3b5bb366e7267e36f4069848cf455543b3fa5700e"
+    },
+    {
+      "name": "zap",
+      "parameter": "zapVersion",
+      "version": "2.15.0",
+      "digest_parameter": "zapDigest",
+      "digest": "sha256:8dc78e39fafc3281ac2cf54eab05c3ea02721a1ea58f1c135f981a57f4e218b1",
+      "reviewed": "2026-10-27",
+      "verified_by": "2026-10-27: Docker-Content-Digest of zaproxy/zap-stable:2.15.0 from registry-1.docker.io (the tag's index), F-G08.",
+      "note": "DAST. Deploy tier only. Pinned by digest (F-G08): the ZAP job fails on an empty zapDigest. Bump zapVersion, zapDigest and this entry together (`docker buildx imagetools inspect zaproxy/zap-stable:<version>`)."
+    }
+  ]
+}

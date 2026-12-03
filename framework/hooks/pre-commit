@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# gitleaks pre-commit hook (C6 / agent.md §8).
+#
+# The only control that runs BEFORE a secret reaches the server and before any CI or AI review sees the
+# diff. It scans the STAGED changes with gitleaks and blocks the commit on a finding. It is the free
+# stand-in for ADO Advanced Security push protection — the same tool G1 runs, one step earlier.
+#
+# Installed by setup-project.py (each person's run sets `git config core.hooksPath framework/hooks`).
+# By hand: git config core.hooksPath framework/hooks
+#
+# Requires either the gitleaks binary on PATH or Docker. Pin the image tag to match the G1 gate
+# (framework/pipelines/scanner-pins.json). Set SDLC_SKIP_GITLEAKS=1 to bypass for one commit (use
+# sparingly — the CI gate will still catch it).
+set -euo pipefail
+
+if [ "${SDLC_SKIP_GITLEAKS:-0}" = "1" ]; then
+  echo "gitleaks pre-commit: skipped (SDLC_SKIP_GITLEAKS=1)."
+  exit 0
+fi
+
+GITLEAKS_TAG="${GITLEAKS_TAG:-v8.21.2}"   # keep in step with scanner-pins.json
+
+# The project's rules and allow-list, as G1 uses them (F-P01: the hook ran with gitleaks' defaults).
+CONFIG_ARGS=()
+if [ -f framework/pipelines/gitleaks.toml ]; then
+  CONFIG_ARGS=(--config framework/pipelines/gitleaks.toml)
+fi
+
+run_gitleaks() {
+  if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks protect --staged --redact --no-banner ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}
+  elif command -v docker >/dev/null 2>&1; then
+    docker run --rm -v "$(pwd):/repo" -w /repo \
+      "zricethezav/gitleaks:${GITLEAKS_TAG}" protect --staged --redact --no-banner ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}
+  else
+    # Setup installs this hook for everyone (core.hooksPath): without a scanner it warns and lets the
+    # commit through — G1 scans every push — instead of blocking every commit on that laptop.
+    echo "gitleaks pre-commit: WARNING — neither the gitleaks binary nor Docker is available, so the staged" >&2
+    echo "changes were NOT scanned. Install gitleaks (https://github.com/gitleaks/gitleaks) or Docker;" >&2
+    echo "the G1 gate still scans this push." >&2
+    exit 0
+  fi
+}
+
+if run_gitleaks; then
+  exit 0
+else
+  echo "" >&2
+  echo "gitleaks pre-commit: a secret was detected in the staged changes — commit blocked." >&2
+  echo "Remove the secret and read it from configuration/a secret store (FP-05, agent.md §5)." >&2
+  echo "If this is a false positive, add a scoped §12.11 waiver; do not disable the hook." >&2
+  exit 1
+fi

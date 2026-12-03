@@ -1,0 +1,387 @@
+# framework/pipelines/azure-pipelines.root.yml
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────────┐
+# │ REFERENCE ROOT PIPELINE — copy to your repo root as `azure-pipelines.yml`, then do 3 things: │
+# │                                                                                             │
+# │  1. CREATE THE ADO PIPELINE OBJECT from this file. A committed YAML does NOTHING on its own  │
+# │     — nothing runs until a pipeline definition in Azure DevOps points at it:                 │
+# │        az pipelines create --name "<project> CI (G1/G2)" \                                │
+# │          --repository <repo> --branch <default-branch> \                                     │
+# │          --yml-path azure-pipelines.yml --skip-run false                                     │
+# │     (or ADO UI → Pipelines → New pipeline → Existing YAML). Confirm ONE run completes.       │
+# │                                                                                             │
+# │  2. SET THE DEFAULT BRANCH below to your project's §12.1 default branch. This template ships │
+# │     with `main` + `release/*`; do NOT leave an example value that doesn't match your repo.   │
+# │                                                                                             │
+# │  3. MAKE THE GATES REQUIRED. "Runs on PR" ≠ "blocks a bad PR". You MUST add a branch policy  │
+# │     (build validation) on the target branch, or PRs merge even when a gate fails:            │
+# │        Project Settings → Repos → Branch policies → <branch> → Build Validation → this        │
+# │        pipeline, Required. (Or: az repos policy build create ...)                            │
+# │                                                                                             │
+# │  Gate scripts: G2 + the G1/G3 gate adapters ship runnable; only `smoke-test.py` is            │
+# │  project-owned — run `preflight.py`. See pipelines/scripts/README.md. This file contains NO   │
+# │  project-specific build steps (image builds etc. live in your own build pipelines).          │
+# └───────────────────────────────────────────────────────────────────────────────────────────┘
+#
+# Canonical gate triggers (see agent.md §2 — the single source of truth):
+#   G1         on every commit/push to a PR branch  (tests + gitleaks secret scan)
+#   G2         on the PR, after G1                   (deterministic: lint, types, spec-alignment — no LLM)
+#   G3-Static  on the PR + push, after G2            (Opengrep SAST + osv-scanner SCA + SBOM — checkout-only)
+#   G3-Deploy  per environment, on merge/tag         (container scan + DAST — needs a registry + deployed env)
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────────┐
+# │ DEFAULT: G1 + G2 + the G3-STATIC security tier run on every PR (`runG3: true`, C9/decision 8). │
+# │ G3-Static is checkout-only (Opengrep SAST, osv-scanner SCA+licences, spec-trace, SBOM) — so it │
+# │                                                                                             │
+# │ can BLOCK a merge. The G3-DEPLOY tier is OFF by default (`runG3Deploy: false`): it needs a      │
+# │ container registry and a deployed staging environment. Wiring it in before that exists gives    │
+# │ long red runs and teams disable the gates. Turn the deploy tier on per environment once         │
+# │ docs/ops/platform-prerequisites-<env>.md records `gate_status: go`. Set `runG3: false` only to  │
+# │ opt a repo out of static security scanning entirely.                                            │
+# │                                                                                             │
+# │ TWO WAYS TO RUN G3:                                                                          │
+# │                                                                                             │
+# │  1. RECOMMENDED — the separate release pipeline `azure-pipelines.release.yml`. It has        │
+# │     `trigger: none` + `pr: none`, so no branch push and no PR can ever start it; you run it  │
+# │     manually, on a tag, or on a schedule. Nothing to mis-scope.                              │
+# │                                                                                             │
+# │  2. IN THIS FILE — set `runG3: true` below. Then SCOPE IT with a runtime, environment-aware  │
+# │     stage `condition:` so it does not fire on every merge to every branch. The tier          │
+# │     templates ship a worked example; the shape is:                                           │
+# │                                                                                             │
+# │        condition: and(succeeded(),                                                           │
+# │                       ne(variables['Build.Reason'], 'PullRequest'),                          │
+# │                       startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))    │
+# │                                                                                             │
+# │     ⚠ `Build.SourceBranch` IS A RUNTIME VARIABLE. Branch matching MUST be a runtime          │
+# │     `condition:`. A compile-time `${{ if startsWith(variables['Build.SourceBranch'], ...) }}`│
+# │     is evaluated during template expansion, when that variable is EMPTY — so it silently     │
+# │     no-ops: the stage is dropped (or kept) unconditionally and the pipeline still looks      │
+# │     correctly configured. `runG3` itself is a parameter, so a `${{ if }}` is right for IT.   │
+# │                                                                                             │
+# │  Either way, start with the STATIC tier only (`runG3Deploy: false`) and turn the deploy tier │
+# │  See the sdlc-check-platform-prerequisites skill for the deploy-tier prerequisites.              │
+# │                                                                                                 │
+# └───────────────────────────────────────────────────────────────────────────────────────────┘
+
+# CI trigger — runs G1 + G2 + G3-Static on pushes to the protected branch (replace `main` with your
+# §12.1 branch). The G3-Deploy tier joins only when `runG3Deploy: true` and its environment is `go`.
+trigger:
+  branches:
+    include:
+      - main            # ← replace with your project's default branch (agent.md §12.1)
+      - release/*
+
+# PR trigger — runs the gates when a PR is opened/updated. NOTE: this alone does not BLOCK a PR;
+# a branch policy (build validation) is what makes it required. See banner step 3.
+pr:
+  branches:
+    include:
+      - main            # ← replace with your project's default branch (agent.md §12.1)
+
+# onboardingMode — set ONCE at project setup (agent.md §12.10 `gate_onboarding_mode`; Rex mirrors it
+# here). false = steady-state strict gates. true = onboarding an existing repo: G2 and the G3-Static
+# security tier run even if G1 is still red (e.g. inherited suite not yet CI-ready) so the later gates
+# can be validated (F37 — the scans read the code, not the tests). The deploy tier is not loosened, and a
+# red PREFLIGHT still stops every gate (each one depends on the Preflight stage directly).
+# Revert to false at steady state; preflight enforces the advisory_until deadline. This is a per-project DECISION, not a change to the default gate semantics.
+parameters:
+  - name: onboardingMode
+    type: boolean
+    default: false
+  # staticEgressPool — G-9 / reachability. Name of a fixed-egress agent pool (self-hosted or a Managed
+  # DevOps Pool behind a NAT gateway) whose IP is allowlisted for staging / the scanner sources. Set this in
+  # a deny-by-default tenant, where a hosted agent's rotating egress IP is unreachable. Empty = hosted.
+  - name: staticEgressPool
+    type: string
+    default: ''
+  # runG3 — ON by default (C9 / decision 8). The G3-STATIC tier is now checkout-only security scanning
+  # (Opengrep SAST + osv-scanner SCA + spec traceability + SBOM) — the same class of check as G1/G2, so
+  # it belongs shift-left on every PR, which is also the only posture in which the security gate can
+  # block a merge. The DEPLOY tier stays off (runG3Deploy: false) until the platform exists. Set runG3
+  # false only to opt a repo out of static security scanning entirely.
+  - name: runG3
+    type: boolean
+    default: true
+  # runG3Deploy — only meaningful when runG3 is true. false = the static security tier only
+  # (SAST, deps+licence, secrets, spec traceability, SBOM, release note): no container registry,
+  # no staging environment, no platform-prerequisites gate needed. Set true once
+  # docs/ops/platform-prerequisites-<env>.md records `gate_status: go`.
+  # g3StageCondition -- WHEN G3 runs. This is the supported way to do option 2 in agent.md
+  # §12.9 (keep G3 in this pipeline and scope it), and it replaces the old instruction to
+  # edit the shared tier template, which pipelines/README.md asks you not to do.
+  #   PRs into release branches, and release-branch pushes (blocks a PR into release/*):
+  #     "and(succeeded(), or(startsWith(variables['System.PullRequest.TargetBranch'], 'refs/heads/release/'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/')))"
+  #   release branches only (post-merge, does not block a PR):
+  #     "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))"
+  # DEFAULT (decision 8): "succeeded()" — the static tier runs on PRs and pushes, so the security gate
+  # can block a merge. It is checkout-only, so the cost is minutes, not infrastructure.
+  - name: g3StageCondition
+    type: string
+    default: "succeeded()"
+  # Before turning runG3Deploy on (Rex does this — .claude/skills/sdlc-check-platform-prerequisites/
+  # references/g3-deploy.md, "Before switching G3-Deploy on"): docs/ops/platform-prerequisites-<env>.md at `gate_status: go` (preflight requires it),
+  # these PIPELINE VARIABLES — containerRegistry, imageName, dockerRegistryServiceConnection, stagingUrl
+  # (the URL ZAP and E2E test) — and the three job switches, each set to 'true' or 'false':
+  # HasUI (E2E / Playwright), HasPerfSLO (JMeter), HasRunningApp (ZAP). Preflight refuses them unset.
+  - name: runG3Deploy
+    type: boolean
+    default: false
+  # g3DeployStageCondition — WHEN the deploy tier runs (F53). Empty (default) = the same as
+  # g3StageCondition. Either way the composer adds "not a pull request": G3_Deploy builds and pushes an
+  # image and drives a real staging environment, so it never runs on unreviewed PR code, even though
+  # the static tier does. Set it to run the deploy tier on its own schedule — e.g. during brownfield
+  # onboarding, while G3_Static is still red, to validate the deploy tier anyway:
+  #   "in(dependencies.G3_Static.result, 'Succeeded', 'SucceededWithIssues', 'Failed')"
+  - name: g3DeployStageCondition
+    type: string
+    default: ''
+  - name: sbomSpdx                          # G3-Static: also write an SPDX SBOM (F41 — needs an osv-scanner pin that writes SPDX; CycloneDX is always written)
+    type: boolean
+    default: false
+  - name: scanPaths                         # G3-Static: what SAST / SCA / SBOM read, space-separated ('.' = whole repo) — F50, §12.15
+    type: string
+    default: '.'
+  - name: scanExcludePaths                  # G3-Static: paths ANOTHER team owns — their findings are recorded `excluded`, never judged (F50)
+    type: string
+    default: ''
+  # ── Gate configuration knobs (set these here; setup-project.py's configure_gates prints the values).
+  #    These are the per-project choices; scanner VERSION pins are framework-managed in
+  #    framework/pipelines/scanner-pins.json, not here. See TOOLING-BOM.md §1a + agent.md §12.9. ──
+  - name: secretScanner                     # G1 secret tool: gitleaks (free, default) | advanced-security (licensed)
+    type: string
+    default: 'gitleaks'
+    values: [ 'gitleaks', 'advanced-security' ]
+  - name: secretScanMode                    # G1: enforce | warn (onboarding) | not-applicable
+    type: string
+    default: 'enforce'
+    values: [ 'enforce', 'warn', 'not-applicable' ]
+  - name: maxAllowedSeverity                # G3 severity floor — findings at/above this block
+    type: string
+    default: 'High'
+  - name: securityBaselineFile              # brownfield baseline (empty = strict) — §12.10
+    type: string
+    default: ''
+  - name: securityBaselineAdoptGate         # F-G01 — the ONE gate whose current findings a PR may add to the baseline
+    type: string                            # (the reviewed --adopt-gate route); empty = the baseline may only shrink
+    default: ''
+  - name: opengrepConfig                    # G3-Static SAST ruleset (LOCAL path; never a live registry) — G-9
+    type: string
+    default: 'framework/opengrep/forbidden-patterns.yml'
+  - name: enableBandit                      # G3-Static: optional Python-depth SAST (Level O)
+    type: boolean
+    default: false
+  - name: enableIacScan                     # G3-Static: IaC misconfiguration scan (Trivy config) — ADVISORY, never blocks; turn on when the repo has IaC
+    type: boolean
+    default: false
+  - name: zapScanMode                       # G3-Deploy DAST: baseline (passive) | full (active, disposable env)
+    type: string
+    default: 'baseline'
+    values: [ 'baseline', 'full' ]
+  - name: containerScanMode                 # G3-Deploy image scan (F54): not-applicable (default) → warn → seed-baseline --adopt-gate container → enforce
+    type: string
+    default: 'not-applicable'
+    values: [ 'enforce', 'warn', 'not-applicable' ]
+  - name: smokeEnvFile                      # G3-Deploy smoke-test env file (empty = none; set-but-missing fails)
+    type: string
+    default: ''
+  - name: traceabilityBaselineCommit        # G3-Static: spec-trace baseline (empty = strict; SHA = brownfield)
+    type: string
+    default: ''
+  - name: dockerfilePath                    # G3-Deploy: path to the Dockerfile (build-shape input)
+    type: string
+    default: 'Dockerfile'
+  - name: buildContext                      # G3-Deploy: docker build context (default = repo root)
+    type: string
+    default: '.'
+  - name: containerPort                     # G3-Deploy: port the app listens on inside the container
+    type: number
+    default: 8000
+  # G3-Deploy: the repo's OTHER images (agent.md §12.15 components) — built, scanned and pushed in the same
+  # G3_Deploy stage; one with a containerPort is also health-checked. The primary image stays imageName +
+  # dockerfilePath / buildContext / containerPort (the app ZAP and E2E test). Empty = one image. e.g.
+  #   - { name: myapp-web, dockerfile: web/Dockerfile, buildContext: web, containerPort: 80 }
+  - name: g3AdditionalImages
+    type: object
+    default: []
+  - name: nodeWorkingDirectory              # G1 + G2 + G3-Deploy E2E: folder holding package.json ('.' = repo root; e.g. 'frontend') — §12.15
+    type: string
+    default: '.'
+  - name: nodeVersion                       # G1 + G2 + G3-Deploy: the project's Node version (F51 — G2 was pinned to 20.x)
+    type: string
+    default: '24.x'
+  - name: pytestIgnorePaths                 # G1: test paths kept out of the run (pytest --ignore) — e.g. files failing at import; each is CI-deferred (F38, §12.10)
+    type: object
+    default: []
+  - name: javaWorkingDirectory              # G1 + G2: folder holding pom.xml / build.gradle(.kts) ('.' = repo root) — §12.15
+    type: string
+    default: '.'
+  - name: javaVersion                       # G1 + G2: the JDK the project builds with (preinstalled on the agent; 21 or 25 — java.md)
+    type: string
+    default: '21'
+  - name: dotnetWorkingDirectory            # G1 + G2: folder `dotnet test` / `dotnet format` run in ('.' = repo root) — §12.15
+    type: string
+    default: '.'
+  - name: dotnetVersion                     # G1 + G2: the .NET SDK (UseDotNet@2); `dotnet format` ships with it
+    type: string
+    default: '10.x'
+  - name: requireConventionalPrefix         # G2 + G3-Static: §9.1 Conventional Commits prefix — false = warn per commit, true = fail
+    type: boolean
+    default: false
+  - name: coverageThreshold                 # G1: line-coverage floor in % (agent.md §12.5) — raise only; lowering it is a §12.11 waiver
+    type: number
+    default: 80
+  - name: coverageScope                     # G1: changed (diff-cover on the PR's changed lines, default) | all (whole repo) — §12.5
+    type: string
+    default: 'changed'
+    values: [ 'changed', 'all' ]
+
+# ── Pipeline secrets live in an ADO LIBRARY VARIABLE GROUP, LINKED HERE (finding 3). Creating the
+#    group in Pipelines → Library is not enough — a group is invisible to a pipeline until the YAML
+#    references it. Mark each value Secret in the group. The default stack needs only `adoPat`
+#    (posting the G3 PR summary); `nvdApiKey` is needed only if you enable the optional
+#    Dependency-Check (JVM/.NET). There is NO AI key — no LLM runs in CI.
+#    Rex creates the group, adds `adoPat` as a Secret and authorizes this pipeline (and the release
+#    pipeline, which links the same group) — you only create the token and paste its value.
+variables:
+  - group: sdlc-pipeline-secrets            # same name in azure-pipelines.release.yml; Rex changes both if needed
+
+stages:
+  # Preflight runs FIRST. A committed gate that references a missing script or an unset variable
+  # otherwise fails obscurely mid-run (or silently) — this turns that into one clear message up front.
+  # G1 (next stage, no explicit dependsOn) implicitly depends on this, so a red preflight stops the gates.
+  - stage: Preflight
+    displayName: Preflight — gates can actually run
+    jobs:
+      - job: preflight
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+          - script: python framework/pipelines/scripts/preflight.py
+            displayName: Verify scripts + variables + the platform gate
+            env:
+              # Declare WHICH stages this pipeline composes, so preflight requires only the secrets they
+              # actually read. v1.39.0 (finding 2): G2 needs NO secret (the AI review is gone), so only
+              # g3_static is listed — its PR-summary comment needs `adoPat`. There is no `aiApiKey`.
+              requiredSecrets: g3_static
+              adoPat: $(adoPat)
+              # B1 — enforce the platform gate for the target env: preflight fails if
+              # docs/ops/platform-prerequisites-$(targetEnv).md is missing, not `gate_status: go`, or its
+              # recorded ci_identity != the pipeline's. Leave `targetEnv` unset to skip it ONLY while the deploy tier is off —
+              # with it on, targetEnv defaults to dev and the gate doc is always required (item 3). Set both in agent.md §12.9 / §12.14.
+              targetEnv:  $(targetEnv)
+              ciIdentity: $(ciIdentity)
+              # Item 1 — preflight checks this mirrors agent.md §12.10 gate_onboarding_mode.
+              onboardingMode: ${{ parameters.onboardingMode }}
+              # Item 3 — with the deploy tier on, the platform gate doc is always required (targetEnv
+              # defaults to dev): G3-Deploy cannot run before the platform pre-flight is `go`.
+              runDeployTier: ${{ parameters.runG3Deploy }}
+              # Item 2 — preflight checks each additional image (name, Dockerfile present, port).
+              deployAdditionalImages: ${{ convertToJson(parameters.g3AdditionalImages) }}
+          - script: python framework/pipelines/scripts/waiver-check.py --registry framework/agent.md
+            displayName: Enforce §12.11 waiver registry (expiry / third-renewal)
+            # Runs ONCE, early: fails the whole pipeline on an expired-but-active waiver or a waiver
+            # renewed ≥3× (amend the rule instead). The gates read the live active-waiver export
+            # themselves. This is the machine enforcement the registry always claimed but never had.
+
+  # Template paths start with `/`: Azure Pipelines resolves them from the repository root, so they work
+  # from the copy at the root (azure-pipelines.yml). A relative path resolves next to the including file
+  # — `azure-pipelines.g1.yml` at the repo root, which does not exist — and the pipeline won't compile.
+  - template: /framework/pipelines/azure-pipelines.g1.yml     # G1 — tests + secret detection (on commit/push to the PR branch)
+    parameters:
+      staticEgressPool: ${{ parameters.staticEgressPool }}   # gitleaks image pull (C6)
+      secretScanner: ${{ parameters.secretScanner }}
+      secretScanMode: ${{ parameters.secretScanMode }}
+      securityBaselineFile: ${{ parameters.securityBaselineFile }}
+      nodeWorkingDirectory: ${{ parameters.nodeWorkingDirectory }}
+      nodeVersion: ${{ parameters.nodeVersion }}
+      pytestIgnorePaths: ${{ parameters.pytestIgnorePaths }}
+      javaWorkingDirectory: ${{ parameters.javaWorkingDirectory }}
+      javaVersion: ${{ parameters.javaVersion }}
+      dotnetWorkingDirectory: ${{ parameters.dotnetWorkingDirectory }}
+      dotnetVersion: ${{ parameters.dotnetVersion }}
+      coverageThreshold: ${{ parameters.coverageThreshold }}   # §12.5 — the floor reaches G1 only through here
+      coverageScope: ${{ parameters.coverageScope }}
+  - template: /framework/pipelines/azure-pipelines.g2.yml     # G2 — deterministic checks: lint/types + spec-alignment (on the PR, dependsOn G1)
+    parameters:
+      onboardingMode: ${{ parameters.onboardingMode }}
+      preflightStage: Preflight        # onboarding lets G2 run with G1 red, never with preflight red
+      staticEgressPool: ${{ parameters.staticEgressPool }}
+      nodeWorkingDirectory: ${{ parameters.nodeWorkingDirectory }}
+      nodeVersion: ${{ parameters.nodeVersion }}
+      javaWorkingDirectory: ${{ parameters.javaWorkingDirectory }}
+      javaVersion: ${{ parameters.javaVersion }}
+      dotnetWorkingDirectory: ${{ parameters.dotnetWorkingDirectory }}
+      dotnetVersion: ${{ parameters.dotnetVersion }}
+      requireConventionalPrefix: ${{ parameters.requireConventionalPrefix }}
+  # G3 — security/compliance/integration. G3-Static ON by default (`runG3: true`); G3-Deploy OFF until
+  # `runG3Deploy: true` and the platform gate is `go` (see the banner at the top of this file).
+  # `runG3` is a PARAMETER, so a compile-time `${{ if }}` is the correct construct here: whether a
+  # stage EXISTS is a compile-time decision. Branch scoping is NOT — see the warning below.
+  - ${{ if parameters.runG3 }}:
+    - template: /framework/pipelines/azure-pipelines.g3.yml   # composer: G3_Static (+ G3_Deploy when runG3Deploy is true)
+      parameters:
+        # F37 — onboarding mode reaches the static security tier too. G3_Static only READS the code
+        # (SAST, dependencies, licences, SBOM, traceability), so an inherited test suite that is still
+        # red must not hold it back — `succeeded()` is transitive, so a red G1 skipped G3 even with G2
+        # green. One switch, one deadline (advisory_until): with onboardingMode on and the default
+        # g3StageCondition, G3_Static runs succeededOrFailed(), like G2. A condition set on purpose is
+        # kept. The DEPLOY tier is never loosened by it: it keeps the strict default unless
+        # g3DeployStageCondition says otherwise.
+        ${{ if and(eq(parameters.onboardingMode, true), eq(parameters.g3StageCondition, 'succeeded()')) }}:
+          stageCondition: succeededOrFailed()
+          deployStageCondition: ${{ coalesce(parameters.g3DeployStageCondition, 'succeeded()') }}
+        ${{ else }}:
+          stageCondition: ${{ parameters.g3StageCondition }}
+          deployStageCondition: ${{ parameters.g3DeployStageCondition }}
+        runDeployTier: ${{ parameters.runG3Deploy }}
+        sbomSpdx: ${{ parameters.sbomSpdx }}
+        scanPaths: ${{ parameters.scanPaths }}
+        scanExcludePaths: ${{ parameters.scanExcludePaths }}
+        staticEgressPool: ${{ parameters.staticEgressPool }}
+        maxAllowedSeverity: ${{ parameters.maxAllowedSeverity }}
+        securityBaselineFile: ${{ parameters.securityBaselineFile }}
+        securityBaselineAdoptGate: ${{ parameters.securityBaselineAdoptGate }}
+        opengrepConfig: ${{ parameters.opengrepConfig }}
+        enableBandit: ${{ parameters.enableBandit }}
+        enableIacScan: ${{ parameters.enableIacScan }}
+        zapScanMode: ${{ parameters.zapScanMode }}
+        containerScanMode: ${{ parameters.containerScanMode }}
+        nodeVersion: ${{ parameters.nodeVersion }}
+        smokeEnvFile: ${{ parameters.smokeEnvFile }}
+        traceabilityBaselineCommit: ${{ parameters.traceabilityBaselineCommit }}
+        requireConventionalPrefix: ${{ parameters.requireConventionalPrefix }}
+        dockerfilePath: ${{ parameters.dockerfilePath }}
+        buildContext: ${{ parameters.buildContext }}
+        containerPort: ${{ parameters.containerPort }}
+        additionalImages: ${{ parameters.g3AdditionalImages }}
+        preflightStage: Preflight      # no G3 tier runs after a red preflight, whatever its condition
+        workingDirectory: ${{ parameters.nodeWorkingDirectory }}   # M1 — E2E runs where the UI lives
+    # ⚠ To restrict G3 to release branches / a specific environment, set `g3StageCondition`
+    # above — do NOT edit the tier templates (pipelines/README.md: shared, don't edit) and do NOT
+    # wrap the template reference above in `${{ if startsWith(variables['Build.SourceBranch'], ...) }}`:
+    # `Build.SourceBranch` does not exist at template-expansion time, so that guard silently no-ops.
+
+# After G3, project-specific deploy stages go here (per agent.md §12.9) — NOT in the shared template.
+#
+# ⚠ KEEP DEPLOY STAGES OUT OF THE PR GRAPH. A `pr:` trigger builds this whole file on every PR, so any
+# deploy stage you add here is compiled AND evaluated on PR builds too — which can point a PR at a real
+# deployment environment. Guard each deploy stage the same way G3 is (exclude PR builds). Worked example:
+#
+# BETTER STILL: put deploy stages in the separate `azure-pipelines.release.yml` (trigger: none,
+# pr: none), where no PR can compile them at all. That is where the G3 tiers now live too.
+#
+#   - stage: Deploy_Test
+#     displayName: Deploy to Test (auto on G3 green)
+#     dependsOn: G3_Deploy        # the stage id `G3` no longer exists — the tiers are
+#                                 # G3_Static and G3_Deploy (use G3_Static if runG3Deploy is false)
+#     # only on a real merge build, never on a PR:
+#     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+#     jobs:
+#       - deployment: deploy_test
+#         environment: Test           # ADO Environment (approvals/checks live here) — evaluated on PR builds
+#         pool: { vmImage: ubuntu-latest }   # if the stage is compiled into the PR graph. The condition above
+#         strategy: { runOnce: { deploy: { steps: [ ... ] } } }   # keeps it out.
+#   - stage: Deploy_Staging (manual approver: QA)      # same `ne(Build.Reason,'PullRequest')` guard
+#   - stage: Deploy_Prod    (manual approver: Release Manager)   # same guard

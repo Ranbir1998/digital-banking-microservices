@@ -1,0 +1,525 @@
+# framework/pipelines/azure-pipelines.g2.yml
+#
+# ┌───────────────────────────────────────────────────────────────────────────────────────┐
+# │ THIS IS A STAGE *TEMPLATE*. It references scripts under framework/pipelines/scripts/.    │
+# │ G2 status: all referenced scripts ARE shipped as reference implementations               │
+# │ (spec-alignment.py, fp-check.py). No AI/LLM call runs in CI (C7). See scripts/README.md. │
+# └───────────────────────────────────────────────────────────────────────────────────────┘
+#
+# G2 — deterministic code review (on PR). NO LLM call in CI (C7): the semantic review moved to the
+# buddy (Cody/Rex, which has whole-repo context a three-line diff cannot give). G2 now runs:
+#   - lint + types (Ruff/ESLint/mypy/tsc — the FP-01/02/03/04/08/09 enforcers; Checkstyle FP rules +
+#     Spotless for Java, `dotnet format` for .NET)
+#   - spec alignment (every PR commit cites a spec id; each cited spec exists and is approved; a
+#     behaviour change updates its spec or carries a spec_sync_log entry). AC coverage is NOT checked
+#     here — that is G1's ac_coverage job (ac-coverage-check.py).
+#   - forbidden-pattern advisory checks (FP-06/07 — threshold heuristics, non-blocking)
+#   - Spectral OpenAPI lint (optional)
+#
+# MULTI-COMPONENT REPOS: Python lint already covers every changed .py file repo-wide (the pack's own
+# framework/ excluded). For JS/TS, set `nodeWorkingDirectory` to the folder holding package.json /
+# eslint config / tsconfig (default: the repo root). See agent.md §12.15.
+
+parameters:
+  - name: pythonVersion
+    type: string
+    default: '3.12'
+  - name: staticEgressPool
+    type: string
+    default: ''                            # G-9 / reachability: name of a FIXED-EGRESS agent pool whose
+                                           # IP is allowlisted for the tool downloads the lint jobs make
+                                           # (PyPI). Empty = Microsoft-hosted. See agent.md §8 / Rex G-9.
+  # C3 — the deterministic lint + type layer. These enforce the Forbidden Patterns the FP table already
+  # names `lint` for (FP-01/02/03/04/08/09); until now no linter ran anywhere. Pinned like the scanners
+  # (framework/pipelines/scanner-pins.json). eslint/tsc come from the project's own node_modules (npx).
+  - name: ruffVersion
+    type: string
+    default: '0.6.9'
+  - name: mypyVersion
+    type: string
+    default: '1.11.2'
+  # prev-37 — where the JS/TS project lives (its package.json, eslint config and tsconfig). Default '.'
+  # = the repo root. A UI in a subfolder (e.g. 'frontend') sets it so `npm ci`, ESLint and tsc run
+  # there instead of failing at the root with `npm error code EUSAGE`. See agent.md §12.15.
+  - name: nodeWorkingDirectory
+    type: string
+    default: '.'
+  # F51 — the Node version ESLint and tsc run on. It was hard-coded to 20.x, so a project on another
+  # version was linted and type-checked with a runtime it does not use. Same default as G1's nodeVersion;
+  # the root pipeline sets both from one knob.
+  - name: nodeVersion
+    type: string
+    default: '24.x'
+  # Java lint (lint_java). Checkstyle runs the pack's FP-only config (framework/pipelines/checkstyle-fp.xml
+  # — the Java counterpart of Ruff's narrowed --select), pinned and checksum-verified like Trivy. It needs
+  # JRE 21+, so it runs on the agent's preinstalled JDK 21 whatever javaVersion the project builds with.
+  # Spotless runs only when the project's build declares it (its own version and rules, like ESLint).
+  - name: checkstyleVersion
+    type: string
+    default: '14.1.0'
+  - name: checkstyleChecksum
+    type: string
+    default: '51e2bc7fed1bb56808aa39045f655a316194997acd24bac5195253dcf342b380'   # sha256 of checkstyle-<v>-all.jar
+  - name: checkstyleConfig
+    type: string
+    default: 'framework/pipelines/checkstyle-fp.xml'
+  - name: javaWorkingDirectory
+    type: string
+    default: '.'
+  - name: javaVersion
+    type: string
+    default: '21'
+  # .NET lint (lint_dotnet) — `dotnet format --verify-no-changes`, which ships with the SDK: the SDK
+  # version IS the pin (scanner-pins.json `dotnet-format`). Rules come from the project's .editorconfig.
+  - name: dotnetWorkingDirectory
+    type: string
+    default: '.'
+  - name: dotnetVersion
+    type: string
+    default: '10.x'
+  # §9.1 Conventional Commits prefix (`feat(scope): US-1234 …`). false (default) = each commit without
+  # one is reported as a warning; true = it fails spec-alignment. The spec id itself always fails.
+  - name: requireConventionalPrefix
+    type: boolean
+    default: false
+  - name: lintScope
+    type: string
+    default: 'changed'                     # changed | all — brownfield gates CHANGED files only, matching
+    values: [ 'changed', 'all' ]           # G1's coverageScope. 'all' checks the whole tree.
+  - name: onboardingMode
+    type: boolean
+    default: false                         # ONBOARDING ONLY (decided at project setup — agent.md §12.10
+                                           # gate_onboarding_mode). When true, G2 still dependsOn G1 for
+                                           # ordering but runs even if G1 is RED, so G2 can be validated
+                                           # before an inherited test suite is fully CI-ready. Reverts to
+                                           # false at steady state. Steady-state default keeps gates strict.
+
+  # The pipeline's Preflight stage. When set, this stage depends on it directly and runs only if it is
+  # green: onboardingMode lets a gate run with G1 red, never with preflight red (a red preflight means a
+  # gate cannot run correctly — a missing script, secret or platform gate). Root passes 'Preflight'.
+  - name: preflightStage
+    type: string
+    default: ''
+
+stages:
+  - stage: G2
+    displayName: G2 — lint, types & spec alignment
+    dependsOn:
+      - G1
+      - ${{ if ne(parameters.preflightStage, '') }}:
+        - ${{ parameters.preflightStage }}
+    # Steady state: only run when G1 passed. Onboarding: run regardless of G1 result (still ordered
+    # after it) so a not-yet-green G1 can't block G2 from being validated — see #F / onboardingMode.
+    ${{ if and(eq(parameters.onboardingMode, true), ne(parameters.preflightStage, '')) }}:
+      condition: and(in(dependencies.${{ parameters.preflightStage }}.result, 'Succeeded', 'SucceededWithIssues'), succeededOrFailed())
+    ${{ elseif eq(parameters.onboardingMode, true) }}:
+      condition: succeededOrFailed()
+    ${{ else }}:
+      condition: succeeded()
+    jobs:
+
+      # ------------------------------------------------------------------
+      # OpenAPI lint — Spectral (deterministic) is the OpenAPI check now that the AI review is gone
+      # (C7). It is OPTIONAL — enable per project in agent.md §12.5. To turn on, set
+      # EnableSpectral=true and uncomment the job below.
+      # ------------------------------------------------------------------
+      # - job: spectral_lint
+      #   displayName: Spectral OpenAPI lint [OPTIONAL]
+      #   condition: and(succeeded(), eq(variables['EnableSpectral'], 'true'))
+      #   pool:
+      #     vmImage: ubuntu-latest
+      #   steps:
+      #     - task: NodeTool@0
+      #       inputs: { versionSpec: '20.x' }
+      #     - script: |
+      #         npm install -g @stoplight/spectral-cli
+      #         spectral lint docs/api/openapi.yaml \
+      #           --ruleset framework/spectral.yaml \
+      #           --fail-severity=error \
+      #           --format=junit \
+      #           --output spectral.junit.xml
+      #       displayName: Run Spectral
+      #     - task: PublishTestResults@2
+      #       inputs:
+      #         testResultsFiles: 'spectral.junit.xml'
+      #         testRunTitle: 'Spectral OpenAPI lint'
+      #       condition: succeededOrFailed()
+
+      # ================================================================
+      # C3 — deterministic lint + type checking (the FP enforcers).
+      # ================================================================
+      # HasPython / HasNode are detected once by G1's detect_stack job; G2 dependsOn G1, so these jobs
+      # read that decision via stageDependencies rather than detecting the stack a second time. Scope
+      # is CHANGED files by default (brownfield-safe, like G1 coverage): pre-existing violations do not
+      # turn a repo red on day one; new and changed code is held to the standard.
+      - job: lint_types_python
+        displayName: Lint + types — Ruff, mypy (Python)
+        condition: eq(stageDependencies.G1.detect_stack.outputs['detect.HasPython'], 'true')
+        pool:                                  # ruff/mypy come from PyPI — needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch the base branch while authenticated, then drop the token before anything
+              # else. (ruff/mypy do not execute project code, but the pattern is kept uniform.)
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]auth header still present after drop"; exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - bash: |
+              set -euo pipefail
+              python -m pip install --quiet "ruff==${{ parameters.ruffVersion }}" "mypy==${{ parameters.mypyVersion }}"
+            displayName: Install Ruff + mypy (pinned)
+          - bash: |
+              set -euo pipefail
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              # F24 — resolve the diff base. On a PR, compare to the target branch. On a non-PR build
+              # (push/merge) origin/HEAD is often unset on ADO's detached checkout, so the diff silently
+              # emptied and nothing was linted; use HEAD~1 (the last commit) per the §12.1 changed-lines
+              # doctrine, and fall back to linting everything if there is no parent commit.
+              if [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                BASE="HEAD~1"
+              else
+                BASE=""
+              fi
+              # F5 — `framework/` is the pack's own vendored code (CLI scripts that print by design), not
+              # the project's: excluded, so a PR that updates the pack doesn't fail G2 on pack files.
+              if [ "${{ parameters.lintScope }}" = "all" ] || [ -z "$BASE" ]; then
+                mapfile -t FILES < <(git ls-files -- '*.py' ':(exclude)framework/')
+              else
+                mapfile -t FILES < <(git diff --name-only --diff-filter=d "${BASE}...HEAD" -- '*.py' ':(exclude)framework/')
+              fi
+              if [ ${#FILES[@]} -eq 0 ]; then echo "No Python files in scope — nothing to lint."; exit 0; fi
+              printf 'Linting %d file(s):\n' "${#FILES[@]}"; printf '  %s\n' "${FILES[@]}"
+              # Forbidden Patterns: FP-01 S110/E722 · FP-02 T201 · FP-03 B006 ·
+              # FP-08 ASYNC210/220/221/222/230/251 · FP-09 PGH004 (blanket noqa).
+              # F5 — NOT RUF100: under a narrowed --select every rule outside it counts as "not enabled",
+              # so RUF100 flagged every reasoned `# noqa: X` for a rule the project's own config enables.
+              # F44 — both always run and the step fails on either. Under `set -e` a Ruff failure used to
+              # end the step before mypy started, and nothing said mypy had been skipped.
+              RUFF_RC=0
+              ruff check --select S110,E722,T201,B006,ASYNC210,ASYNC220,ASYNC221,ASYNC222,ASYNC230,ASYNC251,PGH004 -- "${FILES[@]}" || RUFF_RC=$?
+              # Incremental typing (brownfield decision): don't follow imports into untyped deps,
+              # and flag a blanket `# type: ignore` with no code (FP-09 for types).
+              MYPY_RC=0
+              mypy --follow-imports=skip --ignore-missing-imports --warn-unused-ignores -- "${FILES[@]}" || MYPY_RC=$?
+              echo "Ruff exit ${RUFF_RC} · mypy exit ${MYPY_RC}"
+              exit $(( RUFF_RC > MYPY_RC ? RUFF_RC : MYPY_RC ))
+            displayName: Ruff + mypy (changed files by default)
+
+      - job: lint_types_js
+        displayName: Lint + types — ESLint, tsc (JS/TS)
+        condition: eq(stageDependencies.G1.detect_stack.outputs['detect.HasNode'], 'true')
+        pool:
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - task: NodeTool@0
+            inputs: { versionSpec: '${{ parameters.nodeVersion }}' }   # F51 — was hard-coded 20.x
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch + drop BEFORE `npm ci` runs package.json scripts (PR-authored code).
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]auth header still present after drop"; exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - bash: |
+              set -euo pipefail
+              npm ci
+            displayName: npm ci (project toolchain — eslint/tsc come from here)
+            workingDirectory: ${{ parameters.nodeWorkingDirectory }}
+          - bash: |
+              set -euo pipefail
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              # F24 — see the Python block: non-PR builds use HEAD~1, not origin/HEAD (often unset on
+              # ADO's detached checkout), and fall back to all files when there is no parent commit.
+              if [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                BASE="HEAD~1"
+              else
+                BASE=""
+              fi
+              # Runs inside nodeWorkingDirectory: ls-files lists, and `diff --relative` limits + rewrites,
+              # paths relative to it — so ESLint receives paths it can resolve from the project's config.
+              if [ "${{ parameters.lintScope }}" = "all" ] || [ -z "$BASE" ]; then
+                mapfile -t FILES < <(git ls-files -- '*.js' '*.jsx' '*.ts' '*.tsx')
+              else
+                mapfile -t FILES < <(git diff --relative --name-only --diff-filter=d "${BASE}...HEAD" -- '*.js' '*.jsx' '*.ts' '*.tsx')
+              fi
+              if [ ${#FILES[@]} -eq 0 ]; then echo "No JS/TS files in scope — nothing to lint."; exit 0; fi
+              printf 'Linting %d file(s):\n' "${#FILES[@]}"; printf '  %s\n' "${FILES[@]}"
+              # Uses the PROJECT's eslint config (FP-04 @typescript-eslint/no-explicit-any and FP-09
+              # eslint-comments/require-description need the project's plugins). FP-02 no-console is a
+              # core rule and is enforced here regardless of project config.
+              # F44 — both always run; the step fails on either (an ESLint failure no longer hides tsc).
+              ESLINT_RC=0
+              npx --no-install eslint --rule '{"no-console":"error"}' -- "${FILES[@]}" || ESLINT_RC=$?
+              # Type check (project tsconfig). --noEmit: check only. Whole-project by design — tsc has
+              # no per-file mode that resolves cross-file types correctly.
+              TSC_RC=0
+              npx --no-install tsc --noEmit || TSC_RC=$?
+              echo "ESLint exit ${ESLINT_RC} · tsc exit ${TSC_RC}"
+              exit $(( ESLINT_RC > TSC_RC ? ESLINT_RC : TSC_RC ))
+            displayName: ESLint + tsc (changed files by default)
+            workingDirectory: ${{ parameters.nodeWorkingDirectory }}
+
+      - job: lint_java
+        displayName: Lint — Checkstyle FP rules, Spotless (Java)
+        condition: eq(stageDependencies.G1.detect_stack.outputs['detect.HasJava'], 'true')
+        pool:                                  # the Checkstyle jar comes from GitHub — needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch + drop BEFORE Spotless runs the project's build (PR-authored code).
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]auth header still present after drop"; exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - task: JavaToolInstaller@0            # Checkstyle 13+ needs JRE 21; it only parses source, so
+            inputs:                            # this is independent of the JDK the project builds with
+              versionSpec: '21'
+              jdkArchitectureOption: x64
+              jdkSourceOption: PreInstalled
+          - bash: |
+              set -euo pipefail
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              # F24 — see lint_types_python: HEAD~1 on non-PR builds, everything with no parent commit.
+              if [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                BASE="HEAD~1"
+              else
+                BASE=""
+              fi
+              if [ "${{ parameters.lintScope }}" = "all" ] || [ -z "$BASE" ]; then
+                mapfile -t FILES < <(git ls-files -- '*.java' ':(exclude)framework/')
+              else
+                mapfile -t FILES < <(git diff --name-only --diff-filter=d "${BASE}...HEAD" -- '*.java' ':(exclude)framework/')
+              fi
+              if [ ${#FILES[@]} -eq 0 ]; then echo "No Java files in scope — nothing to lint."; exit 0; fi
+              printf 'Linting %d file(s):\n' "${#FILES[@]}"; printf '  %s\n' "${FILES[@]}"
+              # Pinned + checksum-verified, like Trivy: a jar that does not match is never run.
+              V="${{ parameters.checkstyleVersion }}"
+              JAR="${AGENT_TEMPDIRECTORY:-/tmp}/checkstyle-${V}-all.jar"
+              curl -fsSL -o "$JAR" "https://github.com/checkstyle/checkstyle/releases/download/checkstyle-${V}/checkstyle-${V}-all.jar"
+              echo "${{ parameters.checkstyleChecksum }}  $JAR" | sha256sum -c -
+              # FP-01 empty catch / catch Throwable · FP-02 System.out|err, printStackTrace · FP-09
+              # @SuppressWarnings without `// reason:`. Exit code = number of violations.
+              java -jar "$JAR" -c "${{ parameters.checkstyleConfig }}" -- "${FILES[@]}"
+            displayName: Checkstyle FP rules (changed files by default)
+          - task: JavaToolInstaller@0
+            inputs:
+              versionSpec: '${{ parameters.javaVersion }}'
+              jdkArchitectureOption: x64
+              jdkSourceOption: PreInstalled
+          - bash: |
+              set -euo pipefail
+              # Formatting is the project's decision: Spotless runs only if the build declares it, with the
+              # build's own version, rules and ratchet. A build without it is not a failure.
+              if [ -f pom.xml ] && grep -q 'spotless-maven-plugin' pom.xml; then
+                MVN=mvn; [ -x ./mvnw ] && MVN=./mvnw
+                "$MVN" -B -ntp spotless:check
+              elif ls build.gradle build.gradle.kts >/dev/null 2>&1 && grep -qs 'com.diffplug.spotless' build.gradle build.gradle.kts; then
+                GRADLE=gradle; [ -x ./gradlew ] && GRADLE=./gradlew
+                "$GRADLE" --no-daemon spotlessCheck
+              else
+                echo "The build does not declare Spotless — no formatting check (Checkstyle FP rules ran above)."
+              fi
+            displayName: Spotless (only when the build declares it)
+            workingDirectory: ${{ parameters.javaWorkingDirectory }}
+
+      - job: lint_dotnet
+        displayName: Lint — dotnet format (.NET)
+        condition: eq(stageDependencies.G1.detect_stack.outputs['detect.HasDotnet'], 'true')
+        pool:                                  # restore pulls from NuGet — needs egress
+          ${{ if ne(parameters.staticEgressPool, '') }}:
+            name: ${{ parameters.staticEgressPool }}
+          ${{ else }}:
+            vmImage: ubuntu-latest
+        variables:
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'   # the SDK reports usage by default; the BoM promises none
+          DOTNET_NOLOGO: '1'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true           # for ONE authenticated fetch, dropped immediately (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # T-1.5 — fetch + drop BEFORE `dotnet format` restores (MSBuild runs PR-authored targets).
+              git fetch --no-tags --quiet origin
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+              if git config --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+                echo "##[error]auth header still present after drop"; exit 2
+              fi
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              version: '${{ parameters.dotnetVersion }}'
+          - bash: |
+              set -euo pipefail
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              if [ -n "$TB" ]; then
+                BASE="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                BASE="HEAD~1"
+              else
+                BASE=""
+              fi
+              # Paths relative to dotnetWorkingDirectory (`diff --relative`), as `dotnet format --include` expects.
+              if [ "${{ parameters.lintScope }}" = "all" ] || [ -z "$BASE" ]; then
+                mapfile -t FILES < <(git ls-files -- '*.cs' '*.fs' '*.vb' ':(exclude)framework/')
+              else
+                mapfile -t FILES < <(git diff --relative --name-only --diff-filter=d "${BASE}...HEAD" -- '*.cs' '*.fs' '*.vb' ':(exclude)framework/')
+              fi
+              if [ ${#FILES[@]} -eq 0 ]; then echo "No .NET source files in scope — nothing to lint."; exit 0; fi
+              printf 'Checking %d file(s):\n' "${#FILES[@]}"; printf '  %s\n' "${FILES[@]}"
+              # Same workspace choice as G1's unit_tests_dotnet: the one solution/project here, else each project.
+              mapfile -t TOP < <(find . -maxdepth 1 \( -name '*.sln' -o -name '*.slnx' -o -name '*.csproj' -o -name '*.fsproj' \))
+              if [ ${#TOP[@]} -eq 1 ]; then
+                TARGETS=("${TOP[0]}")
+              else
+                mapfile -t TARGETS < <(find . -path ./.git -prune -o -path ./framework -prune -o -path ./.claude -prune -o \
+                  \( -name '*.csproj' -o -name '*.fsproj' \) -print | sort)
+              fi
+              # whitespace + style + analyzers at the project's .editorconfig severities; --verify-no-changes
+              # fails (exit 2) on anything `dotnet format` would rewrite. Every target runs.
+              RC=0
+              for t in "${TARGETS[@]}"; do
+                dotnet format "$t" --verify-no-changes --include "${FILES[@]}" || RC=$?
+              done
+              exit $RC
+            displayName: dotnet format --verify-no-changes (changed files by default)
+            workingDirectory: ${{ parameters.dotnetWorkingDirectory }}
+
+      - job: spec_alignment_check
+        displayName: Spec alignment check
+        # Deterministic and free — it reads the PR description and the linked spec. Runs on its own
+        # (it never depended on the removed AI review).
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # F6: the drift check needs the base-branch diff; the
+            persistCredentials: true           # default shallow checkout made it skip, always.
+          - bash: |
+              set -euo pipefail
+              # Fetch the base branch while authenticated, then drop the token before the gate runs
+              # (T-1.5). Without this the merge-base can't resolve and drift detection never runs.
+              git fetch --no-tags --quiet origin || true
+              for k in $(git config --name-only --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true); do
+                git config --unset-all "$k" || true
+              done
+            displayName: Fetch base branch, then drop the credential (T-1.5)
+          - bash: |
+              set -euo pipefail
+              # Verifies, for EVERY commit in the PR range (as spec-trace.py does in G3): it cites a spec
+              # id (§9.1 exemptions apply) · each cited spec exists and is design_approved|implemented|
+              # merged (or a lite spec's active|graduated) · a behaviour change carries an update to its
+              # spec or a spec_sync_log entry · the Conventional Commits prefix and the spec id first
+              # after it (warn; fail with requireConventionalPrefix). It does not check ACs — G1's
+              # ac_coverage job does.
+              # Read the ADO env vars, never the $(System.*) macros — on a non-PR build the macro is
+              # left literal and bash runs it as a command (F6, the macro-as-command class).
+              TB="${SYSTEM_PULLREQUEST_TARGETBRANCH:-}"
+              # F24 — non-PR builds have no PR target; origin/HEAD is often unset on ADO's detached
+              # checkout, so bound the diff against HEAD~1 (the last commit) per §12.1 when there is no
+              # PR target, falling back to HEAD on a parent-less first commit.
+              if [ -n "$TB" ]; then
+                TARGET="origin/$(echo "$TB" | sed 's|refs/heads/||')"
+              elif git rev-parse --verify -q HEAD~1 >/dev/null; then
+                TARGET="HEAD~1"
+              else
+                TARGET="HEAD"
+              fi
+              PREFIX=""
+              if [ "${{ parameters.requireConventionalPrefix }}" = "True" ] || [ "${{ parameters.requireConventionalPrefix }}" = "true" ]; then
+                PREFIX="--require-conventional-prefix"
+              fi
+              python framework/pipelines/scripts/spec-alignment.py \
+                --pr-id "${SYSTEM_PULLREQUEST_PULLREQUESTID:-}" \
+                --target-ref "$TARGET" $PREFIX
+            displayName: Spec alignment audit
+          - bash: |
+              set -euo pipefail
+              # The buddies read the guidelines and patterns through the knowledge skills in
+              # .claude/skills/, built from the project's framework/guidelines/ and framework/patterns/.
+              # A change to one of those committed without the rebuild never reaches a buddy — fail it.
+              if [ -f framework/scripts/knowledge_skills.py ]; then
+                python framework/scripts/knowledge_skills.py --check
+              else
+                echo "framework/scripts/knowledge_skills.py not present (framework older than v1.40) — skipped."
+              fi
+            displayName: Knowledge skills match the guidelines and patterns
+
+      # C7 — FP-06/07 advisory checks (replacing what the AI review nominally covered). Heuristic
+      # thresholds, so they REPORT and do not fail the build until tuned and promoted via §12.10.
+      - job: fp_advisory
+        displayName: Forbidden-pattern advisory (FP-06/07/09)
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs: { versionSpec: '${{ parameters.pythonVersion }}' }
+          - checkout: self
+            fetchDepth: 1
+          - script: |
+              # Advisory by default (exit 0). To promote to blocking once thresholds are tuned, add
+              # --fail here and record the promotion under agent.md §12.10.
+              # F45 — also FP-09's reason clause: a `# noqa: X` / `# type: ignore[X]` / `eslint-disable…`
+              # / `@ts-ignore` with no reason is reported here (Ruff's PGH004 only catches a blanket noqa).
+              python framework/pipelines/scripts/fp-check.py --root .
+            displayName: FP-06/07/09 advisory scan
+
+# Gate semantics (C7 — no LLM in CI):
+#   - lint + types (Ruff/ESLint/mypy/tsc, Checkstyle/Spotless, dotnet format) fail G2 directly on a
+#     violation in changed code.
+#   - spec-alignment fails G2 if a PR commit cites no spec id, a cited spec is missing or not approved,
+#     or a behaviour change neither updates its spec nor has a spec_sync_log entry. A commit without a
+#     Conventional Commits prefix, or whose spec id is not first after it, is a warning (a failure with
+#     requireConventionalPrefix: true).
+#     Acceptance-criteria coverage is G1's (ac_coverage), not G2's.
+#   - the knowledge-skills check fails G2 when a guideline or pattern changed without
+#     `python framework/scripts/knowledge_skills.py` (the buddies would keep reading the old text).
+#   - the FP-06/07 advisory check reports at `suggest` and does NOT fail the build until its
+#     thresholds are tuned and it is promoted via §12.10.
+#   - Every job here is independent and additive: any one failing fails G2.
+#   - The semantic review is buddy-side (Cody/Rex, the sdlc-review-code skill), advisory by
+#     nature; the CI gates (G1/G2/G3) remain the deterministic backstop for all three tools.

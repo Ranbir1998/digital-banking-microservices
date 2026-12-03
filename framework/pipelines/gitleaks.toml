@@ -1,0 +1,61 @@
+# gitleaks.toml — SDLC framework secret-scan ruleset (G1, free default scanner).
+#
+# F7 — gitleaks' built-in rules are strong on cloud-provider API keys and generic high-entropy
+# tokens but miss several shapes that are common in Azure / .NET repositories. This file EXTENDS the
+# defaults (useDefault = true) — it never replaces them — with those shapes. A project may point
+# `gitleaksConfig` (azure-pipelines.g1.yml) at its own copy to add further rules.
+#
+# These are DETECTION PATTERNS, not secrets. No secret value appears here (FP-05). Every rule is
+# anchored on its assignment keyword to keep the false-positive rate low; a false positive is waived
+# per §12.11 against the rule id below (the `id` is what the waiver registry cites).
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "azure-storage-account-key"
+description = "Azure Storage account key (64-byte, 88-char base64) in an AccountKey= assignment"
+# 86 base64 chars + '==' padding = the canonical 88-char storage key. Anchored on AccountKey= so a
+# random 88-char blob elsewhere is not flagged.
+regex = '''(?i)accountkey\s*=\s*([A-Za-z0-9+/]{86}==)'''
+keywords = ["accountkey"]
+
+[[rules]]
+id = "azure-storage-connection-string"
+description = "Azure Storage / Service Bus connection string carrying an inline key"
+regex = '''(?i)(?:DefaultEndpointsProtocol|Endpoint)=[^;]+;.*?(?:AccountKey|SharedAccessKey)=([A-Za-z0-9+/]{43,}={0,2})'''
+keywords = ["defaultendpointsprotocol", "endpoint="]
+
+[[rules]]
+id = "azure-shared-access-key"
+description = "Azure SharedAccessKey= secret (Service Bus / Event Hub / Relay SAS policy key)"
+regex = '''(?i)sharedaccesskey\s*=\s*([A-Za-z0-9+/]{43,}={0,2})'''
+keywords = ["sharedaccesskey"]
+
+[[rules]]
+id = "azure-sas-signature"
+description = "Azure Shared Access Signature token (sig= component)"
+regex = '''(?i)[?&]sig=([A-Za-z0-9%+/]{43,}(?:%3D|=){0,2})'''
+keywords = ["sig="]
+
+[[rules]]
+id = "dotnet-connection-string-password"
+description = "Inline Password=/Pwd= in a .NET SQL/ADO connection string"
+# F36 — anchored on CONNECTION-STRING context: a Server=/Data Source=/Host=/Database=/User ID=… key
+# and its `;` must come before Password=/Pwd= on the same line. The unanchored form matched any
+# `password = <anything>`, so in Python it flagged exactly the lines that do it right —
+# `password=keyvault.get_secret(...)`, `password=password` — 8 false positives on one repo, every one
+# always-block. A password written before the other keys (`Password=…;Server=…`) is not matched; that
+# order is rare, and the default generic rules still apply to it.
+regex = '''(?i)(?:server|data source|host|database|initial catalog|user id|uid|username|user)\s*=\s*[^;"'\n]*;[^"'\n]*?(?:password|pwd)\s*=\s*([^;"'\s()]{6,})'''
+keywords = ["password=", "pwd="]
+# Obvious placeholders, and the pack's own documentation (framework/ is pack-owned; its guidelines show
+# connection strings on purpose). Waive anything else per project, per §12.11.
+[rules.allowlist]
+regexTarget = "match"
+regexes = [
+  '''(?i)(?:password|pwd)\s*=\s*(?:\$\(|\{\{|<|%|your|changeme|placeholder|example|xxx+|\*{3,})''',
+]
+paths = [
+  '''(^|/)framework/''',
+]

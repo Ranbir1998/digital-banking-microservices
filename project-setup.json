@@ -1,0 +1,11 @@
+{
+  "_comment": "SDLC project setup, shared by the Dev Lead. Team member imports with `setup.bat --import <this file>` instead of copy/pasting from an email. No secrets stored \u2014 ADO uses `az login`.",
+  "schema": 1,
+  "generated": "2026-12-02",
+  "pack_version": "1.42.0",
+  "project_name": "Digital Banking Microservices",
+  "repo_url": "",
+  "branch": "main",
+  "project_type": "brownfield",
+  "mcp_servers": {}
+}

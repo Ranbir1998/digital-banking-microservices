@@ -1,0 +1,20 @@
+{
+ "inputs": {
+  "external skills (agent.md \u00a712.16)": "4f53cda18c2baa0c",
+  "framework/CLAUDE.md": "c3460aab42bc0105",
+  "framework/agents/_BUDDY_BASE.md": "174e13357dfcbf18",
+  "framework/agents/ada-requirements-buddy.md (System prompt)": "26ce665c72fe5101",
+  "framework/agents/aldo-architect-buddy.md (System prompt)": "ce42ee2abc1d02aa",
+  "framework/agents/cody-coding-buddy.md (System prompt)": "f026687a8a48bdff",
+  "framework/agents/faye-ux-buddy.md (System prompt)": "726c1f7cb09c09e4",
+  "framework/agents/lex-dev-lead-buddy.md (System prompt)": "a284abe88b3fec04",
+  "framework/agents/rex-devops-buddy.md (System prompt)": "f398e10486765bf1",
+  "framework/agents/sam-scrum-buddy.md (System prompt)": "42b9125e5b92978e",
+  "framework/agents/tess-qa-buddy.md (System prompt)": "3afe593ddfaa4f94",
+  "framework/copilot-instructions.md": "81c8e84946244f8d",
+  "setup's buddy-file generator": "df3ccfb1b416bad5",
+  "skills (each buddy's capability index)": "d3562182ba048e40",
+  "stack (agent.md \u00a712.2)": "java"
+ },
+ "version": "1.42.0"
+}

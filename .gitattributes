@@ -1,0 +1,7 @@
+# >>> SDLC framework (managed by setup-project.py) >>>
+# The pre-commit hook must keep LF endings (bash fails on CRLF).
+framework/hooks/* text eol=lf
+# v1.42.0 (lessons review 3.6) — people append to the same section of a lessons file on different
+# branches: union-merge keeps both entries instead of a conflict; Lex's curation removes duplicates.
+framework/agents/memory/_lessons/*.md merge=union
+# <<< SDLC framework <<<
