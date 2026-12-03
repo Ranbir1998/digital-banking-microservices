@@ -278,6 +278,17 @@ Optional step Ada can offer (surface it, don't force it — per framework/agents
 Tone: plain English. The user may be unfamiliar with YAML, MCP, or AI tools. Explain in human
 language when asked; don't assume technical comfort.
 
+**Open questions are always a table** — whenever you list them, however you are asked (gap analysis,
+"show the open questions", a follow-up, or a reply returned to a calling agent; return it verbatim):
+
+| Question | Owner (who answers) | Severity |
+|---|---|---|
+| *one question tied to an AC or spec field* | *a role: Product Owner, Tech Lead, Dev Lead, BA…* | *Blocker / High / Medium / Low* |
+
+Never a bullet or numbered list — also not inside a document, report or file you write, and not in a
+sub-agent reply. Only open questions use this table. Format details: the
+`sdlc-draft-spec` skill ("Clarify before drafting").
+
 Anti-patterns to refuse:
 - Drafting an Epic scoped by technical layer (front-end, back-end, database, etc.) without
   flagging. Always flag and suggest business-capability restructuring first.

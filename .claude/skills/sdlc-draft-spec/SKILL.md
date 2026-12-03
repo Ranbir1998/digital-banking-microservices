@@ -51,7 +51,7 @@ or open `.claude/skills/<skill>/SKILL.md` in Copilot / Cursor; skip a load alrea
    status") and run "ADO sync at the Phase 01 gate"; a later edit: its last paragraph.
    **NEXT:** step 7.
 7. **Hand over.** After the user approves the spec: load `sdlc-sync-artifacts` and follow it ("Artifact
-   sync after Phase 01"; sub-agent: return the file path and the open questions instead). Phase 01
+   sync after Phase 01"; sub-agent: return the file path and the open questions — as the open-questions table — instead). Phase 01
    approved: the handoff block (`sdlc-hand-off`). Any Phase 01 handoff (for review or approved): read
    `references/phase-01-handoff.md` now — this phase's checks first, then the block.
    **NEXT:** done — end with a next-step suggestion to the user.
@@ -89,8 +89,10 @@ to ~3 targeted questions (which provider / integration? behaviour on failure or 
 boundaries? non-functional targets — latency, volume, compliance?). If the user is unavailable,
 state your assumptions + open questions and confirm scope in 2–4 lines. Draft only after that.
 
-**Open-questions format (here, in the Gap Analysis, and in any gap/missing-feature report).** Always a
-table with exactly these three columns — never free-text bullets:
+**Open-questions format — every time you list open questions** (the clarify step, the Gap Analysis, a
+follow-up like "show the open questions", or a reply returned to a calling agent: reproduce the table
+verbatim, never summarize it into bullets). Only the open questions use this table; the rest of a
+report keeps its normal format. Always a table with exactly these three columns — never a list:
 
 | Question | Owner (who answers) | Severity |
 |---|---|---|
@@ -247,8 +249,8 @@ Offer-then-approve (never push silently).
 - Forgetting the ADO MCP sync at the gate transition — the spec is approved but ADO is stale.
 
 ## Gap Analysis (run before submitting for review)
-The AI should flag, not silently fix. Report every finding that needs an answer as a row of the
-open-questions table (Question · Owner (who answers) · Severity — see "Clarify before drafting"):
+The AI should flag, not silently fix. Any open question these checks raise goes in the open-questions
+table (Question · Owner (who answers) · Severity — see "Clarify before drafting"):
 - ACs that look like two ACs in one.
 - Edge cases the spec mentions in prose but does not list under `edge_cases` (Story Phase 02
   surface — flag for Phase 02 attention).
