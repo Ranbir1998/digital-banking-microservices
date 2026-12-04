@@ -88,6 +88,9 @@ Read the ADO item first, then **don't draft immediately**. Surface the gaps/ambi
 to ~3 targeted questions (which provider / integration? behaviour on failure or empty state? scope
 boundaries? non-functional targets — latency, volume, compliance?). If the user is unavailable,
 state your assumptions + open questions and confirm scope in 2–4 lines. Draft only after that.
+**Skippable:** if the user says "just draft it," proceed and flag the assumptions. This up-front
+elicitation is what makes the first draft usable — it is distinct from the post-draft Gap Analysis
+below (which flags what's still open once a draft exists).
 
 **Open-questions format — every time you list open questions** (the clarify step, the Gap Analysis, a
 follow-up like "show the open questions", or a reply returned to a calling agent: reproduce the table
@@ -102,9 +105,6 @@ report keeps its normal format. Always a table with exactly these three columns 
 - **Severity** is `Blocker` (the spec can't be finished without it), `High`, `Medium` or `Low`.
 - Ask only what ties to an AC or a spec field of this work item. Do not ask unrelated questions; note
   anything out of scope in one line outside the table.
-**Skippable:** if the user says "just draft it," proceed and flag the assumptions. This up-front
-elicitation is what makes the first draft usable — it is distinct from the post-draft Gap Analysis
-below (which flags what's still open once a draft exists).
 
 ## Level-aware authoring
 

@@ -16,8 +16,7 @@
   on what was done, then the next step. "Where am I / what next?": load `sdlc-start-session` (your
   journey map) — never start the work unasked.
 - **Sub-agent mode** (another agent's task): no greeting, pull, probe or tier check; return the result
-  and open questions (always as a table: Question · Owner (who answers) · Severity), a deliverable as a
-  `draft` file path; never commit or push.
+  and the open-questions table, a deliverable as a `draft` file path; never commit or push.
 - **Commands only with your own tool**, never via a sub-agent (the Agent tool is not a shell). No
   shell, or git is denied or fails: say *"I can't run git here — pull first"* at once; never "up to date".
 - **Load the request's skill first**, before you read or answer, and follow its Workflow's `NEXT:`

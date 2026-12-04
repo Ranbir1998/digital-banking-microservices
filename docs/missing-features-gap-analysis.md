@@ -1,6 +1,6 @@
 # Missing Features Gap Analysis
 
-> **Status: draft** · Written by Ada (sub-agent mode, for Lex) · 2026-12-02 · Read-only analysis. Nothing was built, run, committed or synced.
+> **Status: draft** · Rev 1.2 · Written by Ada (sub-agent mode, for Lex) · rev 1.0 on 2026-12-02, re-verified 2026-12-03 · Read-only analysis. Nothing was built, run, committed or synced. Not compiled, tests not run.
 > Not a spec. It does not change any spec status and carries no ADO sync (ADO is not used on this project, see `docs/brownfield-missing-requirements.md`).
 
 ## 1. Basis and limits
@@ -9,6 +9,7 @@
 - `docs/api/openapi.yaml` is an empty scaffold (`paths: {}`), so there is no API contract to compare against. The implemented endpoints below come from the controllers.
 - Read: all `src/main` Java and `application.yml` of the six services, `docker-compose.yml`, `.env.example`, all six `pom.xml` (dependency names only), `README.md`, `docs/*.md`, `product-context.md` (an unfilled template), both requirement files, `docs/integrations.md`, and the ADR file list.
 - **Not verified (unknown):** runtime behaviour (nothing was built or run); the Dockerfiles; the contents of `.env` (not read); the README claim that an end-to-end transfer and payment integration "Passed"; whether any test exists outside `src/test` (no `src/test` directory and no `*Test*.java` found, `framework/` excluded); contents of ADR-0002 to ADR-0006 beyond their titles; `docs/ops/gate-config.md`.
+- **Rev 1.2 re-read (2026-12-03):** every `src/main` Java file of the six services, all six `application.yml`, `docker-compose.yml`, `.env.example`, the six Dockerfiles, `.gitignore`, `pom.xml` dependency names, `docs/api/openapi.yaml`, `docs/deferred-work.md`, ADR status lines, the five draft specs (headers, AC lists, line references), README and `docs/*flow*.md` claims. Still not verified: runtime behaviour, the real `.env`, `docs/ops/gate-config.md`, ADR bodies beyond status and approval lines.
 - Severity is the analyst's judgement for a retail bank (High = money, security or regulatory exposure, or a promised feature missing; Med = expected product or operability capability; Low = nice to have). It is not a Tech Lead decision.
 
 ## 2. What exists today (confirmed from code)
@@ -26,7 +27,7 @@
 
 | Item | Where specified | State |
 |---|---|---|
-| Authentication, customer identity, ownership checks, service identity, per-customer rate limit, auth audit | `requirement-auth-identity.md`, ADR-0001..0006 | `requirements_approved`; ADRs partly accepted (ADR-0001 accepted, production IdP D-1b open); no code, no `design_approved`. |
+| Authentication, customer identity, ownership checks, service identity, per-customer rate limit, auth audit | `requirement-auth-identity.md`, ADR-0001..0006 | `requirements_approved`; ADR-0001 to ADR-0005 carry `Status: accepted` (ADR-0006 not re-read in rev 1.2; the rev 1.0 text said "partly accepted", so the ADR state has moved or was under-read); production IdP D-1b still open per ADR-0001; no auth code in any `src/main` (re-checked: no security starter in any `pom.xml`), no `design_approved`. |
 | Read-only credit card details API | `requirement.md` | `requirements_approved`; blocked on the auth story; 14 open questions. |
 
 ## 4. Confirmed missing (cited evidence)
@@ -53,6 +54,14 @@
 | C-18 | Gateway hardening: auth filter (specified, not built), TLS, CORS at the gateway, null-guard in the rate-limit key resolver, `gateway` Actuator endpoint exposed, all service ports published to the host. | api-gateway, docker-compose | `RateLimiterConfig` (no null check); `api-gateway/application.yml` (`include: ...gateway`); `docker-compose.yml` publishes 8081 to 8085; `payment-service/.../CorsConfig` allows `*`; auth story A2F, A3F, A8F, A10F, A11F. | High | Covered by the auth story (Section 3) for auth; separate Story for TLS and CORS |
 | C-19 | Documentation drift. README and `docs/transaction-flow.md` name the topic `fraud.check.result` and show `fraud.detected` published by the fraud service; the code uses `fraud.check.clean`, `verification.required`, `transaction.otp.generated`, `transaction.refunded`, `payment.failed`, and `fraud.detected` is published by transaction-service after a wrong OTP. README says an end-to-end transfer "Passed" while `docs/api-documentation.md` says it was not functionally tested. | docs | `README.md` Kafka topics table and verification table; `docs/api-documentation.md` last section; `FraudDetectionService`, `TransactionService` topic constants. | Low | Task |
 | C-20 | OTP handling quality: OTP generated with `Math.random()`, no attempt counter (one wrong OTP blocks the account and refunds), OTP carried in a Kafka event in clear, and the format `%06d` of a value 100000..999999 is redundant. Redis key lacks a separator (`verification:otp<id>`). | transaction-service | `TransactionEventConsumer.consumeVerificationRequired`; `TransactionService.verifyOTP`, `blockAccountAndCompensate`. | Med | Story |
+| C-21 | **New (rev 1.2).** Verify-OTP does not check the transaction status. Calling `POST /{id}/verify` on a transaction that is already COMPLETED (no OTP in Redis, so `storedOtp == null`) runs the compensation: the sender is credited back although the receiver was already credited, so money is created. The call is also open to anyone who knows a transaction id. | transaction-service | `TransactionService.java` lines 99-114 (no status guard before the Redis lookup) and 135-149 (`compensateTransaction` credits the sender, no status check). Also drafted as N-1 in `F-DRAFT-01` / `US-DRAFT-02` AC-12, but absent from the gap report. | High | Covered by `US-DRAFT-02` AC-12 (scope awaiting Tech Lead) |
+| C-22 | **New (rev 1.2).** Webhook state handling: a `payment.failed` webhook overwrites a COMPLETED payment with FAILED, and a repeated `payment.captured` re-publishes `payment.completed`. An unknown order id is only logged. | payment-service | `PaymentService.java` lines 96-125 and 127-153 (no current-status check; the `catch (Exception)` swallows errors). Drafted as N-3 and `US-DRAFT-01` AC-9 to AC-12. | Med | Covered by `US-DRAFT-01` (scope awaiting Tech Lead) |
+| C-23 | **New (rev 1.2).** account-service `deduct` and `credit` accept zero or negative amounts; a negative `deduct` adds money. Only the transfer DTO has `@Positive`. | account-service | `AccountController.java` lines 57-72 (`@RequestParam BigDecimal amount`, no constraint); `AccountService.java` lines 80-106 (no sign check). Drafted as N-5 / `US-DRAFT-04` AC-15a/b. | High (money) while the account endpoints are unauthenticated | Covered by `US-DRAFT-04` AC-15 (scope awaiting Tech Lead) |
+| C-24 | **New (rev 1.2).** No timeout for stuck transactions. A transaction left PROCESSING (fraud or clean event lost) or PENDING_VERIFICATION (customer never calls verify) keeps the sender debited forever. OTP expiry is detected only lazily inside `verifyOTP`. The OTP alert text promises "cancelled and amount refunded automatically", but nothing does it. | transaction-service | grep for `@Scheduled`, `@EnableScheduling`, Redis key-expiry listeners finds nothing; `TransactionService.verifyOTP` lines 110-115 is the only expiry path; `NotificationService.consumeOtpGenerated` message text; `TransactionService.java` line 60 sets PROCESSING after the debit. Related to C-3 but not covered by any draft AC (`F-DRAFT-01` N-4, out of scope by default). | High | Story (scope awaiting Tech Lead) |
+| C-25 | **New (rev 1.2).** Build and container hygiene. Five of six Dockerfiles `COPY target/<name>-0.0.1-SNAPSHOT.jar`, but `target/` is git-ignored, so a fresh clone cannot `docker compose build` until each service is built with Maven; the setup docs do not mention this (grep of README and `docs/setup-guide.md` for `mvn` finds nothing). Only account-service builds inside Docker. No Dockerfile sets a non-root `USER`; no compose `healthcheck`, and `depends_on` has no readiness condition. | repo, docker-compose | `*/Dockerfile` (`COPY` lines; `grep -L USER` lists all six); `.gitignore` lines 7-8; `docker-compose.yml` (no `healthcheck`). README states "Build all six application images: Passed" without that step. | Low | Task (Rex, enabler) |
+| C-26 | **New (rev 1.2).** The payment route's gateway rate limit (5 requests per second, burst 10, keyed by remote IP) also covers `/api/v1/payments/webhook`, so provider callbacks share one limit and could be throttled. | api-gateway | `api-gateway/src/main/resources/application.yml` lines 34-43 (route `Path=/api/v1/payments/**`); `RateLimiterConfig`. Whether Razorpay would hit the limit: unknown, not tested. | Low | Story (with C-1) |
+| C-27 | **New (rev 1.2).** Kafka JSON deserialisation trusts all packages (`spring.json.trusted.packages: "*"`) in four services' consumer config; mitigated by `use.type.headers: false` and a default type of `HashMap`, so impact is low, but there is no payload schema or validation: a malformed or hostile event is accepted as a raw map. | account-, transaction-, fraud-detection-, notification-service | `*/src/main/resources/application.yml` (`trusted: packages: "*"`, 4 matches). Event payloads are untyped `Map<String,Object>` in every listener. | Low | Story |
+| C-28 | **New (rev 1.2).** Config defaults drift from the compose wiring: the Kafka bootstrap default is `localhost:9092` (account), `localhost:29092` (transaction, fraud, notification) or `kafka:29092` (payment); DB hosts are `localhost` or `host.docker.internal`; payment `razorpay.key-id` is the literal `rzp_`. Compose overrides these through environment variables (by Spring relaxed binding, not run), so the default values only matter outside compose. | all | `*/src/main/resources/application.yml`; `docker-compose.yml` environment blocks. This partly answers rev 1.0 open question 5; runtime behaviour still unverified. | Low | Task |
 
 ## 5. Inferred / typical digital-bank gaps (not stated in any repo document)
 
@@ -78,16 +87,20 @@ These are not promised by any file read. They are what a retail digital bank typ
 
 ## 6. Top 10 by priority (analyst view)
 
-1. C-1 Webhook signature verification absent (forgeable payment completion).
-2. C-18 / Section 3 Authentication absent; every money endpoint open (specified, not built).
-3. C-2 No idempotency on transfers or credit events (double credit).
-4. C-3 Swallowed Kafka errors and no outbox/DLQ (lost credits, stuck SAGA).
-5. C-7 Missing transfer validation (same-account, receiver checks).
-6. C-6 Daily limit stored but not enforced.
-7. C-11 No automated tests anywhere.
-8. C-4 Notifications are log lines only.
-9. C-8 Payments have no status query, refund or ledger effect.
-10. C-5 History is sender-only, unpaged, with no statements.
+Rev 1.2: re-ranked after the re-verification; new items marked "(new)". Demo scope is unconfirmed by the Tech Lead (Section 9).
+
+1. C-21 (new) Verify-OTP on a COMPLETED transaction refunds the sender: money is created.
+2. C-23 (new) Zero or negative amounts accepted by `deduct` / `credit`; a negative deduct adds money.
+3. C-1 Webhook signature verification absent (forged payment completion; false status and alert, no account credit today).
+4. C-18 / Section 3 Authentication absent; every money endpoint open (specified, not built).
+5. C-2 No idempotency on transfers or credit events (double credit).
+6. C-3 Swallowed Kafka errors and no outbox/DLQ (lost credits, stuck SAGA).
+7. C-24 (new) No timeout for transactions stuck PROCESSING or PENDING_VERIFICATION; the promised automatic refund does not exist.
+8. C-7 Missing transfer validation (same-account, receiver existence and status).
+9. C-11 No automated tests anywhere.
+10. C-6 Daily limit stored but not enforced.
+
+Dropped out of the Top 10 since rev 1.1: C-4 (notifications are log lines), C-8 (payments have no status query or refund), C-5 (history is sender-only). All three remain open and rated Med.
 
 ## 7. Open questions
 
@@ -97,6 +110,8 @@ These are not promised by any file read. They are what a retail digital bank typ
 4. Should the idempotency, DLQ/outbox and webhook-signature items (C-1 to C-3) be raised as defects against the existing code (`bugfix/` path) or as new Stories? Both need a work item, and ADO is not connected.
 5. Are the Dockerfiles and the real `.env` consistent with the findings (for example `docker-compose` passes `RAZORPAY_KEY_ID`, but `application.yml` hard-codes `rzp_`)? Not verified.
 6. Which of the inferred gaps (Section 5) are in scope for this product? Ada will draft Epic or Feature specs only for the ones the Tech Lead confirms.
+7. (Rev 1.2) Is the demo-scope framing in Section 9 confirmed by the Tech Lead? It is still unconfirmed; it changes the ratings of C-4, C-5, C-6, C-8 and every I-n.
+8. (Rev 1.2) Do the new gaps C-21 (verify-OTP refund), C-23 (negative amounts) and C-24 (stuck transactions) go into `F-DRAFT-01`, or into a separate Story? C-21 and C-23 are already drafted as ACs marked "scope awaiting Tech Lead"; C-24 has no AC.
 
 ## 8. Findings to log in `docs/deferred-work.md` (offered, not written)
 
@@ -104,7 +119,7 @@ Lex's brief was read-only, so nothing was written there. Candidates: C-1 (webhoo
 
 ## 9. Demo-scope re-rating
 
-> Added 2026-12-02 by Ada (for Lex) at the Tech Lead's request. The project is a **demo**, not a production bank (this answers open question 2 for the purposes of this re-rating; the Tech Lead has not confirmed it in a spec). Draft judgement, not a Tech Lead decision. Nothing built or approved.
+> Added 2026-12-02 by Ada (for Lex) at the Tech Lead's request. The project is a **demo**, not a production bank (this answers open question 2 for the purposes of this re-rating; the Tech Lead has not confirmed it in a spec, and as of rev 1.2 that is still unconfirmed). Draft judgement, not a Tech Lead decision. Nothing built or approved.
 
 **Inferred gaps (I-n).** Each is now Low or Out of scope. The Severity cell in Section 5 shows the new rating and the old one.
 
@@ -137,9 +152,89 @@ Lex's brief was read-only, so nothing was written there. Candidates: C-1 (webhoo
 
 C-1, C-2, C-3 and C-7 stay High: they are the integrity defects in the demo's core money flows and are drafted as `F-DRAFT-01` (`specs/`). C-11 (no tests) and C-18 (gateway hardening, mainly the auth story) stay as rated.
 
+## 10. Re-verification (rev 1.2)
+
+> 2026-12-03, Ada (for Lex). Each C-n was re-checked against the current files, not against the rev 1.0 text. Method: full read of every `src/main` Java file, `application.yml`, `docker-compose.yml`, the Dockerfiles and poms, plus greps across the repo (`framework/` and `target/` excluded). Nothing was built or run: **not compiled, tests not run**. "Still open" means the code as written lacks the capability, not that behaviour was observed.
+> **What changed in the repo since rev 1.1:** `git log` shows no commit touching `*.java`, `*.yml`, `pom.xml` or `docker-compose.yml` after the original product commits (latest dated 2026-10-30, `15d00c8`); the only later commits are framework upgrades (`TS-FRAMEWORK-MAINT`). Product code is unchanged, so the rev 1.0 findings were expected to hold, and the re-check confirmed it.
+> **Demo scope:** the Section 9 framing is kept but is **unconfirmed by the Tech Lead**.
+
+### Status of C-1 to C-20
+
+| # | Status | Evidence checked 2026-12-03 |
+|---|---|---|
+| C-1 | still open | `webhook-secret` appears only at `payment-service/src/main/resources/application.yml:29`; grep for `HmacSHA`, `X-Razorpay`, `webhookSecret` in all `.java` returns nothing; `PaymentController.handleWebhook` (lines 34-40) takes a raw `Map`, no header. |
+| C-2 | still open | grep for `idempot` in `.java` and `.yml` returns nothing; `TransferRequest` has no key field (lines 17-27); `referenceNumber` is `UUID.randomUUID()` (`TransactionService.java:62`); `AccountService.consumeTransactionCompleted` (109-121) credits with no duplicate check. |
+| C-3 | still open | grep for `DefaultErrorHandler`, `DeadLetter`, `RetryTopic`, `outbox`, `DltHandler` finds nothing. Every listener catches `Exception` and only logs (`AccountService` lines 118 and 131; transaction `TransactionEventConsumer` 81 and 95; fraud `TransactionEventConsumer` 33; every `NotificationService` listener). `transfer` still deducts first (line 51), saves (64), then sends (76), with no rollback. |
+| C-4 | still open | `NotificationService.sendAlert` (159-168) only logs; `spring-boot-starter-mail` at `notification-service/pom.xml:43`; grep for `JavaMailSender`, `spring.mail` finds nothing; the OTP is in the logged message (`consumeOtpGenerated`). |
+| C-5 | still open | `getTransactionHistory` uses `findBySenderAccountNumberOrderByCreatedAtDesc` (`TransactionService.java:90-97`); `getHistory` has no query params (`TransactionController.java:40-45`). |
+| C-6 | still open | `dailyTransactionLimit` appears only in `Account.java:48`, `AccountResponse.java:24`, `AccountService.java:47` and `:166` (grep); never read in `deductBalance` or `transfer`. |
+| C-7 | still open (wording refined) | `transfer` (43-80) only calls `deductBalance`; no same-account or receiver check; `creditBalance` (99-106) has no status check. Refinement from `F-DRAFT-01`: sender status and funds are checked in account-service (`AccountService.java:85-91`) but surface as a 500; a missing receiver is not rejected, so the debited amount is lost at credit time (exception swallowed at `AccountService.java:118`). |
+| C-8 | still open | `PaymentController` has two endpoints; `REFUNDED` is set nowhere; `.intValue()` at `PaymentService.java:52`; `payment.completed` is consumed only by `NotificationService.consumePaymentCompleted`. |
+| C-9 | still open | grep for `ControllerAdvice`, `ExceptionHandler` finds nothing; services throw `RuntimeException`; the duplicate-email message echoes the email (`AccountService.java:35-36`). |
+| C-10 | still open | `ddl-auto: update` in account, transaction, payment `application.yml`; `username: root` in the same three; grep for `flyway`, `liquibase` in poms finds nothing. ADR-0004 now carries `Status: accepted` (rev 1.0 said only "exists"); no code follows it. |
+| C-11 | still open | `find` for a `test` directory and for `*Test*.java` (excluding `framework/`) returns nothing; every pom has only `spring-boot-starter-test`. |
+| C-12 | still open (note) | No `.github/workflows`; `.github/` holds `agents`, `copilot-instructions.md`, `instructions`, `modernize`; no root `azure-pipelines.yml`. The framework stage templates exist in `framework/pipelines/azure-pipelines*.yml` but nothing includes them. |
+| C-13 | still open | `docs/api/openapi.yaml` is `paths: {}` with "Auto-generated scaffold". |
+| C-14 | still open | Actuator `include: health,info` in five services; no micrometer, zipkin, opentelemetry or prometheus in any pom (grep); `show-sql: true` in account, transaction, payment. |
+| C-15 | still open | grep for `resilience4j`, `CircuitBreaker`, `@Retry` finds nothing; Feign clients have no `fallback`; no Feign timeout property (grep for `timeout`, `feign:` finds only `@EnableFeignClients`), so library defaults apply. |
+| C-16 | still open | `FraudDetectionService` (lines 80-160): three hard-coded checks; running average is `(avg + amount) / 2` (lines 140-141); fraud-detection has no controller. |
+| C-17 | still open | `AccountController` has six endpoints (create, get, balance, block, deduct, credit); `AccountStatus.CLOSED` is set nowhere. |
+| C-18 | still open | No security starter in any pom (grep for `security`); `RateLimiterConfig` has no null guard (lines 13-18); gateway Actuator `include: health,info,gateway` (`api-gateway/application.yml:51`); `CorsConfig` `allowedOrigins("*")`; compose publishes 8080-8085 plus MySQL 3306, Kafka 9092 and Redis 6380 to the host. |
+| C-19 | still open | README lines 139 and 161 and `docs/transaction-flow.md` lines 36, 66 and 87 still say `fraud.check.result`; code uses `fraud.check.clean`. README lines 229-234 still say end-to-end transfer and payment integration "Passed"; README line 154 and `docs/api-documentation.md` line 131 say not tested. |
+| C-20 | still open | `Math.random()` at transaction `TransactionEventConsumer.java:57`; no attempt counter; OTP in the Kafka event (line 75); key `"verification:otp" + id` without separator (`TransactionEventConsumer.java:60`, `TransactionService.java:107`). |
+
+**Counts, C-1 to C-20:** 20 still open (2 with refined wording or a note: C-7, C-12), 0 fixed, 0 changed in substance, 0 cannot verify. Runtime behaviour is unverified for all 20.
+
+### New gaps found in rev 1.2
+
+C-21 to C-28 are added to Section 4.
+
+| # | One-line summary | Rated |
+|---|---|---|
+| C-21 | Verify-OTP on a completed transaction refunds the sender (money created) | High |
+| C-22 | Webhook replay and `payment.failed` overwrite of a COMPLETED payment | Med |
+| C-23 | Zero and negative amounts accepted by `deduct` and `credit` | High |
+| C-24 | No timeout for stuck PROCESSING / PENDING_VERIFICATION transactions; promised automatic refund absent | High |
+| C-25 | Five of six Dockerfiles need a prebuilt jar from the git-ignored `target/`; containers run as root; no healthchecks | Low |
+| C-26 | Webhook route shares the payment IP rate limit | Low |
+| C-27 | Kafka consumers trust all packages and accept untyped maps | Low |
+| C-28 | Config defaults drift from compose wiring | Low |
+
+C-21 to C-23 were first found while drafting the specs (`F-DRAFT-01` findings N-1, N-3, N-5) and are added so the report and the specs agree. C-24 to C-28 come from this re-read. Seen but not added: the `Account` entity has no `@Version` (already I-7); payment `create-order` does not check that the account exists (noted against C-8, not drafted).
+
+### Draft specs against the findings
+
+| Gap | Draft | Match | Notes |
+|---|---|---|---|
+| C-1 | `US-DRAFT-01` | Matches | Status `draft`, rev 2, 14 AC IDs. Cited lines still hold (`PaymentController.java:34-40`, `PaymentService.java:84-94`, `:96-117`, `:127-146`). The spec's point that a COMPLETED payment credits no account is confirmed. C-26 (rate limit on the webhook route) is not covered by any AC; a Phase 02 input. |
+| C-2 | `US-DRAFT-02` | Matches | `draft`, rev 2, 14 AC IDs. AC-12 covers the new C-21. Cited lines (`TransactionService.java:99-114`, `:135-162`, `AccountService.java:109-121`) hold. |
+| C-3 | `US-DRAFT-03` | Matches, one gap | `draft`, rev 2, 19 AC IDs. Retry, dead-letter, rollback and both publish points are covered. **C-24 (stuck PENDING_VERIFICATION and the OTP-expiry promise) has no AC**: N-4 covers only the dead-letter case and is out of scope by default. The Q11 split is still undecided. |
+| C-7 | `US-DRAFT-04` | Matches | `draft`, rev 2, 20 AC IDs. AC-15a/b cover the new C-23. Cited lines (`TransferRequest.java:17-27`, `AccountService.java:80-106`, `AccountController.java:57-72`) hold. |
+| all | `F-DRAFT-01` | Matches | `draft`, rev 2; child-story AC counts (14, 14, 19, 20) match the AC IDs in the four files. No `ado_id` (ADO not configured: `project-setup.json` has `mcp_servers: {}`). Q1 to Q12 are all still "pending Tech Lead", so the marked ACs stay marked. |
+
+The draft specs need no correction from this re-verification. One addition is worth proposing (not made; specs are not edited in this task): an AC or Story for C-24.
+
+### Housekeeping
+
+- `docs/deferred-work.md` is still empty (header only); the Section 8 candidates remain offered, not written. New candidates: C-25, C-26, C-27, C-28.
+- No ADO sync applies (no ADO connection). No spec status was changed. Nothing was committed or pushed.
+
+### Rev 1.3 note: C-24 now has a draft Story
+
+C-24 (stuck PROCESSING / PENDING_VERIFICATION transactions, promised automatic refund) is now covered by the draft Story `US-DRAFT-05` (`specs/US-DRAFT-05.md`, status `draft`, revision 1, 25 ACs, placeholder ID, ADO not connected). It supersedes the statement above that "C-24 has no AC" and the proposal "an AC or Story for C-24" in the Draft specs table. Relations:
+
+- `US-DRAFT-03` still treats automatic recovery of stuck transactions (its N-4) as out of scope; it was not edited. `US-DRAFT-05` is the Story its gap analysis says would be needed.
+- `US-DRAFT-05` depends on, or must be built with, `US-DRAFT-02` AC-9 (repeat-safe credit) and AC-12 (C-21: verify-OTP on a non-pending transaction returns 409), otherwise a late verify-OTP after a timeout refunds twice.
+- Parent: proposed `F-DRAFT-01` (not edited, so its `child_stories` does not list it yet); the Tech Lead decides (Q1 in the Story).
+- Timeout values (proposal: 2 min PROCESSING, 6 min PENDING_VERIFICATION, 30 s check) are Ada's proposals, not decisions. Ten open questions are in the Story; Q9 (which outcome wins when a fraud-clean result and the timeout race) is a Blocker for the Tech Lead.
+
+Nothing was compiled or run; no status changed; nothing was committed, pushed or synced.
+
 ## Revision History
 
 | Rev | Date | Author | Summary of changes |
 |-----|------|--------|--------------------|
 | 1.0 | 2026-12-02 | Ada (for Lex) | Initial draft: 20 confirmed gaps with cited evidence, 15 inferred gaps, top 10, open questions. Read-only; no code run. |
 | 1.1 | 2026-12-02 | Ada (for Lex) | Added Section 9 demo-scope re-rating: I-1..I-15 set to Low or Out of scope; C-4, C-5, C-6, C-8 lowered High to Med. Specs F-DRAFT-01 and US-DRAFT-01..04 drafted for C-1, C-2, C-3, C-7. |
+| 1.2 | 2026-12-03 | Ada (for Lex) | Re-verified C-1 to C-20 against current code: all 20 still open (C-7 wording refined, C-12 noted), none fixed; product code unchanged since 2026-10-30. Added C-21 to C-28 (C-21 to C-23 from draft-spec findings N-1, N-3, N-5; C-24 to C-28 from this re-read). New Section 10, re-ranked Top 10, open questions 7 and 8, ADR status in Section 3 updated. Section 9 demo framing kept and marked unconfirmed. Draft specs checked: no correction needed; C-24 has no AC. Not compiled, tests not run. |
+| 1.3 | 2026-12-03 | Ada (for Lex) | C-24 now has a draft Story, `US-DRAFT-05` (25 ACs, placeholder ID, status draft). Added the Rev 1.3 note before this table; earlier rows and sections not rewritten (the rev 1.2 remark "C-24 has no AC" is superseded by that note). Not compiled, tests not run; nothing committed or synced. |
